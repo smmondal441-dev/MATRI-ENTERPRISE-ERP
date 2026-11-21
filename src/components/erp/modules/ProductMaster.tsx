@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect } from 'react'
 import { useProducts } from '@/lib/hooks/use-erp'
 import {
   ProductService,
@@ -51,8 +51,20 @@ import {
   Trash2,
   AlertTriangle,
   Scale,
+  WandSparkles,
 } from 'lucide-react'
 import type { Product } from '@/lib/db/dexie'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog'
 
 const UNITS_OUTER = ['Bag', 'Peti', 'Carton', 'Box', 'Case', 'Tray']
 const UNITS_BASE = ['Pcs', 'Gm', 'Kg', 'Ml', 'Ltr']
@@ -108,6 +120,8 @@ export function ProductMaster() {
   const [editingId, setEditingId] = useState<number | null>(null)
   const [form, setForm] = useState<FormState>(EMPTY)
   const [search, setSearch] = useState('')
+  // ---- Duplicate-SKU warning (Add / Edit modal) ----
+  const [skuTaken, setSkuTaken] = useState<boolean>(false)
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -121,9 +135,34 @@ export function ProductMaster() {
     )
   }, [products, search])
 
-  const openAdd = () => {
-    setForm(EMPTY)
+  // ---- Live duplicate-SKU check ----
+  // Whenever the user types in the SKU field, check against all rows
+  // (including soft-deleted) so we can warn BEFORE save. In Add mode there's
+  // no `editingId`, so the check is against every existing row.
+  useEffect(() => {
+    if (!open) {
+      setSkuTaken(false)
+      return
+    }
+    let cancelled = false
+    ProductService.isSkuTaken(form.sku, editingId ?? undefined)
+      .then((taken) => {
+        if (!cancelled) setSkuTaken(taken)
+      })
+      .catch(() => {
+        if (!cancelled) setSkuTaken(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [form.sku, open, editingId])
+
+  const openAdd = async () => {
+    // Pre-fill the SKU field with the next safe sequential SKU (max+1).
+    const nextSku = await ProductService.nextSku()
+    setForm({ ...EMPTY, sku: nextSku })
     setEditingId(null)
+    setSkuTaken(false)
     setOpen(true)
   }
 
@@ -146,6 +185,7 @@ export function ProductMaster() {
       opening_stock_pcs: p.opening_stock_pcs,
     })
     setEditingId(p.id ?? null)
+    setSkuTaken(false)
     setOpen(true)
   }
 
@@ -154,6 +194,14 @@ export function ProductMaster() {
       toast({
         title: 'Missing fields',
         description: 'SKU, Company Name and Product Name are required.',
+        variant: 'destructive',
+      })
+      return
+    }
+    if (skuTaken) {
+      toast({
+        title: 'Duplicate SKU',
+        description: `“${form.sku}” is already used by another product. Pick a unique SKU before saving.`,
         variant: 'destructive',
       })
       return
@@ -222,19 +270,100 @@ export function ProductMaster() {
     }
   }
 
+  // ---- Fix Serial Numbers ----
+  // Re-assigns 001, 002, ... to all NON-DELETED products, sorted by id ASC
+  // (creation order). Only the changed rows are written back; each changed
+  // row is marked isSynced=false so it queues for Turso push. Safe because
+  // sales / purchases / damages link via numeric product_id (BigInt FK), not
+  // the display SKU string.
+  const [fixing, setFixing] = useState(false)
+  const fixSerials = async () => {
+    setFixing(true)
+    try {
+      const result = await ProductService.fixSerialNumbers()
+      if (result.changed === 0) {
+        toast({
+          title: 'Serial numbers already clean',
+          description: `All ${result.total} SKUs were already sequential — no changes needed.`,
+        })
+      } else {
+        toast({
+          title: 'Serial numbers fixed',
+          description: `Re-assigned ${result.changed} of ${result.total} SKUs (001 → ${String(
+            result.total
+          ).padStart(3, '0')}). Queued for sync.`,
+        })
+      }
+    } catch (e) {
+      toast({
+        title: 'Fix failed',
+        description: String(e),
+        variant: 'destructive',
+      })
+    } finally {
+      setFixing(false)
+    }
+  }
+
   return (
     <div className="space-y-4">
       <PageHeader
         title="Product Master"
         description="Maintain SKUs, unit hierarchy (Outer → Base), GST, and pricing."
         actions={
-          <Dialog open={open} onOpenChange={setOpen}>
-            <DialogTrigger asChild>
-              <Button onClick={openAdd}>
-                <Plus className="mr-1 h-4 w-4" /> Add Product
-              </Button>
-            </DialogTrigger>
-          </Dialog>
+          <div className="flex items-center gap-2">
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button
+                  variant="outline"
+                  disabled={fixing || (products?.length ?? 0) === 0}
+                  title="Re-number all SKUs sequentially (001, 002, ...)"
+                >
+                  <WandSparkles className="mr-1 h-4 w-4" />
+                  {fixing ? 'Fixing…' : 'Fix Serial Numbers'}
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Fix Product Serial Numbers?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    This will re-assign sequential SKUs{' '}
+                    <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
+                      001
+                    </code>
+                    ,{' '}
+                    <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
+                      002
+                    </code>
+                    , … to all <strong>non-deleted</strong> products, sorted by
+                    creation order. Only the rows whose SKU actually changed
+                    will be saved (and queued for sync to Turso). Purchases,
+                    sales, damages, and returns link to products via numeric
+                    IDs, so historical transactions stay 100% intact.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel disabled={fixing}>Cancel</AlertDialogCancel>
+                  <AlertDialogAction
+                    disabled={fixing}
+                    onClick={(e) => {
+                      e.preventDefault()
+                      fixSerials()
+                    }}
+                  >
+                    {fixing ? 'Fixing…' : 'Fix Serial Numbers'}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+            <Dialog open={open} onOpenChange={setOpen}>
+              <DialogTrigger asChild>
+                <Button onClick={openAdd}>
+                  <Plus className="mr-1 h-4 w-4" /> Add Product
+                </Button>
+              </DialogTrigger>
+            </Dialog>
+          </div>
         }
       />
 
@@ -422,8 +551,15 @@ export function ProductMaster() {
               <Input
                 value={form.sku}
                 onChange={(e) => setForm({ ...form, sku: e.target.value })}
-
+                className="font-mono text-xs"
+                placeholder="001"
               />
+              {skuTaken && (
+                <div className="mt-1 flex items-center gap-1 text-[11px] text-destructive">
+                  <AlertTriangle className="h-3 w-3" />
+                  This SKU is already used by another product.
+                </div>
+              )}
             </Field>
             <Field label="Company Name *">
               <Input
@@ -639,7 +775,9 @@ export function ProductMaster() {
             <Button variant="outline" onClick={() => setOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={save}>{editingId ? 'Update' : 'Add Product'}</Button>
+            <Button onClick={save} disabled={skuTaken}>
+              {editingId ? 'Update' : 'Add Product'}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

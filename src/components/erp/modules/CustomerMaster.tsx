@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect } from 'react'
 import { useCustomers } from '@/lib/hooks/use-erp'
 import { CustomerService } from '@/lib/services/repository'
 import { formatINR } from '@/lib/utils/format'
@@ -25,6 +25,17 @@ import {
   DialogTrigger,
 } from '@/components/ui/dialog'
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog'
+import {
   Table,
   TableBody,
   TableCell,
@@ -33,7 +44,15 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { useToast } from '@/hooks/use-toast'
-import { Users, Plus, Search, Pencil, Trash2 } from 'lucide-react'
+import {
+  Users,
+  Plus,
+  Search,
+  Pencil,
+  Trash2,
+  WandSparkles,
+  AlertTriangle,
+} from 'lucide-react'
 import type { Customer } from '@/lib/db/dexie'
 
 interface FormState {
@@ -65,6 +84,8 @@ export function CustomerMaster() {
   const [editingId, setEditingId] = useState<number | null>(null)
   const [form, setForm] = useState<FormState>(EMPTY)
   const [search, setSearch] = useState('')
+  // ---- Duplicate-customer_id warning (Edit modal) ----
+  const [idTaken, setIdTaken] = useState<boolean>(false)
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -78,10 +99,32 @@ export function CustomerMaster() {
     )
   }, [customers, search])
 
+  // ---- Live duplicate-customer_id check (only in edit mode) ----
+  // Whenever the user types in the Customer Code field, debounce-check against
+  // all rows (including soft-deleted) so we can warn BEFORE save.
+  useEffect(() => {
+    if (!open || editingId == null) {
+      setIdTaken(false)
+      return
+    }
+    let cancelled = false
+    CustomerService.isCustomerIdTaken(form.customer_id, editingId ?? undefined)
+      .then((taken) => {
+        if (!cancelled) setIdTaken(taken)
+      })
+      .catch(() => {
+        if (!cancelled) setIdTaken(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [form.customer_id, open, editingId])
+
   const openAdd = async () => {
     const nextId = await CustomerService.nextCustomerId()
     setForm({ ...EMPTY, customer_id: nextId })
     setEditingId(null)
+    setIdTaken(false)
     setOpen(true)
   }
 
@@ -97,6 +140,7 @@ export function CustomerMaster() {
       customer_type: (c.customer_type as 'Shop' | 'Household') ?? 'Shop',
     })
     setEditingId(c.id ?? null)
+    setIdTaken(false)
     setOpen(true)
   }
 
@@ -105,6 +149,22 @@ export function CustomerMaster() {
       toast({
         title: 'Missing fields',
         description: 'Party Name is required.',
+        variant: 'destructive',
+      })
+      return
+    }
+    if (!form.customer_id.trim()) {
+      toast({
+        title: 'Missing Customer Code',
+        description: 'Customer Code is required.',
+        variant: 'destructive',
+      })
+      return
+    }
+    if (idTaken) {
+      toast({
+        title: 'Duplicate Customer Code',
+        description: `“${form.customer_id}” is already used by another customer. Pick a unique code before saving.`,
         variant: 'destructive',
       })
       return
@@ -133,19 +193,100 @@ export function CustomerMaster() {
     toast({ title: 'Customer deleted', description: c.name })
   }
 
+  // ---- Fix Serial Numbers ----
+  // Re-assigns CUST-0001, CUST-0002, ... to all NON-DELETED customers,
+  // sorted by id ASC (creation order). Only the changed rows are written
+  // back; each changed row is marked isSynced=false so it queues for Turso
+  // push. Safe because sales/collections link via numeric customer_id (BigInt
+  // FK), not the display string.
+  const [fixing, setFixing] = useState(false)
+  const fixSerials = async () => {
+    setFixing(true)
+    try {
+      const result = await CustomerService.fixSerialNumbers()
+      if (result.changed === 0) {
+        toast({
+          title: 'Serial numbers already clean',
+          description: `All ${result.total} customer codes were already sequential — no changes needed.`,
+        })
+      } else {
+        toast({
+          title: 'Serial numbers fixed',
+          description: `Re-assigned ${result.changed} of ${result.total} customer codes (CUST-0001 → CUST-${String(
+            result.total
+          ).padStart(4, '0')}). Queued for sync.`,
+        })
+      }
+    } catch (e) {
+      toast({
+        title: 'Fix failed',
+        description: String(e),
+        variant: 'destructive',
+      })
+    } finally {
+      setFixing(false)
+    }
+  }
+
   return (
     <div className="space-y-4">
       <PageHeader
         title="Customer Master"
         description="Manage retailers, routes, GSTIN, and opening dues."
         actions={
-          <Dialog open={open} onOpenChange={setOpen}>
-            <DialogTrigger asChild>
-              <Button onClick={openAdd}>
-                <Plus className="mr-1 h-4 w-4" /> Add Customer
-              </Button>
-            </DialogTrigger>
-          </Dialog>
+          <div className="flex items-center gap-2">
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button
+                  variant="outline"
+                  disabled={fixing || (customers?.length ?? 0) === 0}
+                  title="Re-number all customer codes sequentially (CUST-0001, CUST-0002, ...)"
+                >
+                  <WandSparkles className="mr-1 h-4 w-4" />
+                  {fixing ? 'Fixing…' : 'Fix Serial Numbers'}
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Fix Customer Serial Numbers?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    This will re-assign sequential codes{' '}
+                    <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
+                      CUST-0001
+                    </code>
+                    ,{' '}
+                    <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
+                      CUST-0002
+                    </code>
+                    , … to all <strong>non-deleted</strong> customers, sorted
+                    by creation order. Only the rows whose code actually
+                    changed will be saved (and queued for sync to Turso).
+                    Sales, collections, and damages link to customers via
+                    numeric IDs, so historical transactions stay 100% intact.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel disabled={fixing}>Cancel</AlertDialogCancel>
+                  <AlertDialogAction
+                    disabled={fixing}
+                    onClick={(e) => {
+                      e.preventDefault()
+                      fixSerials()
+                    }}
+                  >
+                    {fixing ? 'Fixing…' : 'Fix Serial Numbers'}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+            <Dialog open={open} onOpenChange={setOpen}>
+              <DialogTrigger asChild>
+                <Button onClick={openAdd}>
+                  <Plus className="mr-1 h-4 w-4" /> Add Customer
+                </Button>
+              </DialogTrigger>
+            </Dialog>
+          </div>
         }
       />
 
@@ -250,7 +391,18 @@ export function CustomerMaster() {
           </DialogHeader>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label="Customer Code">
-              <Input value={form.customer_id} readOnly className="bg-muted/50 font-mono text-xs" />
+              <Input
+                value={form.customer_id}
+                onChange={(e) => setForm({ ...form, customer_id: e.target.value })}
+                className="font-mono text-xs"
+                placeholder="CUST-0001"
+              />
+              {idTaken && (
+                <div className="mt-1 flex items-center gap-1 text-[11px] text-destructive">
+                  <AlertTriangle className="h-3 w-3" />
+                  This code is already used by another customer.
+                </div>
+              )}
             </Field>
             <Field label="Party Name *">
               <Input
@@ -316,7 +468,9 @@ export function CustomerMaster() {
             <Button variant="outline" onClick={() => setOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={save}>{editingId ? 'Update' : 'Add Customer'}</Button>
+            <Button onClick={save} disabled={idTaken}>
+              {editingId ? 'Update' : 'Add Customer'}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

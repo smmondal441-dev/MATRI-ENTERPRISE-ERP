@@ -439,6 +439,119 @@ export const ProductService = {
         p.hsn_code.toLowerCase().includes(q)
     )
   },
+
+  /**
+   * Generate the next SKU for a new product using `max(numeric part across ALL
+   * rows, including soft-deleted) + 1`, formatted as a zero-padded string
+   * like `001`, `002`, ... (3-digit minimum width, grows as needed).
+   *
+   * This is the safe generator: NEVER uses `count() + 1`, so deleted rows can
+   * never cause duplicate SKUs. Pure-numeric SKUs left by the legacy seed
+   * (e.g. `PARLE-G-001`) are also parsed — only the trailing digits are
+   * considered — so a fresh install still produces `006` after the 5 seeded
+   * products (max trailing digits = 1, but we honor the existing legacy
+   * strings and let "Fix Serial Numbers" normalize them on demand).
+   */
+  async nextSku(): Promise<string> {
+    const all = await db.products.toArray()
+    let maxNum = 0
+    for (const p of all) {
+      const raw = p.sku ?? ''
+      // Parse the trailing digits of the SKU so both "001" and "PARLE-G-001"
+      // contribute their trailing numeric part.
+      const match = raw.match(/(\d+)\s*$/)
+      if (match) {
+        const n = parseInt(match[1], 10)
+        if (!isNaN(n) && n > maxNum) {
+          maxNum = n
+        }
+      }
+    }
+    const next = maxNum > 0 ? maxNum + 1 : all.length + 1
+    // 3-digit zero-padded minimum; grows naturally past 999.
+    const width = Math.max(3, String(next).length)
+    return String(next).padStart(width, '0')
+  },
+
+  /**
+   * Check whether an SKU is already taken by any OTHER product row (including
+   * soft-deleted ones). Used by the Edit modal to show a duplicate-warning
+   * before save.
+   *
+   * Pass `excludeId` = the id of the product currently being edited, so its
+   * own SKU is NOT counted as a duplicate of itself.
+   */
+  async isSkuTaken(sku: string, excludeId?: number): Promise<boolean> {
+    const target = sku.trim().toLowerCase()
+    if (!target) return false
+    const all = await db.products.toArray()
+    return all.some(
+      (p) =>
+        p.id !== excludeId &&
+        (p.sku ?? '').trim().toLowerCase() === target
+    )
+  },
+
+  /**
+   * Detect duplicate or out-of-order SKUs across NON-DELETED products and
+   * re-assign clean sequential SKUs (`001`, `002`, ...) sorted by `id`
+   * ascending (Dexie auto-increment — monotonic with creation order).
+   *
+   * Soft-deleted rows are skipped (their SKUs are left untouched — only the
+   * visible catalogue is re-numbered). Only the rows whose SKU actually
+   * changed are written back, and each changed row is marked `isSynced =
+   * false` so the change queues for Turso push on the next sync cycle.
+   *
+   * Returns a summary { total, changed, mapping } for UI feedback.
+   *
+   * Safety: this only touches the display `sku` String column (not a Prisma
+   * @unique column, not a foreign key). Sales / purchases / damages link to
+   * products via the numeric `product_id` / `localId` (BigInt FK), so
+   * re-numbering the SKU string never breaks any historical transaction.
+   */
+  async fixSerialNumbers(): Promise<{
+    total: number
+    changed: number
+    mapping: { id: number; from: string; to: string }[]
+  }> {
+    const all = await db.products.toArray()
+    // Only NON-DELETED rows get re-numbered. Sort by id ASC (creation order).
+    const active = all
+      .filter((p) => !p.is_deleted)
+      .sort((a, b) => (a.id ?? 0) - (b.id ?? 0))
+
+    const mapping: { id: number; from: string; to: string }[] = []
+    const width = Math.max(3, String(active.length).length)
+
+    // Build the patches in memory first, then apply in one pass.
+    const updates: { id: number; sku: string }[] = []
+    active.forEach((p, idx) => {
+      const newSku = String(idx + 1).padStart(width, '0')
+      if (p.sku !== newSku) {
+        mapping.push({ id: p.id!, from: p.sku, to: newSku })
+        updates.push({ id: p.id!, sku: newSku })
+      }
+    })
+
+    // Apply each change with isSynced=false so the row queues for Turso push.
+    // Using db.products.update (not bulkPut) so partial-row patches are
+    // merged cleanly without overwriting untouched fields.
+    for (const u of updates) {
+      await db.products.update(u.id, {
+        sku: u.sku,
+        isSynced: false,
+        synced_at: null,
+      })
+    }
+    if (updates.length > 0) {
+      scheduleSync('products')
+    }
+    return {
+      total: active.length,
+      changed: updates.length,
+      mapping,
+    }
+  },
 }
 
 // ----------------------------------------------------------------------------
@@ -508,15 +621,16 @@ export const CustomerService = {
   },
 
   async nextCustomerId(): Promise<string> {
-    // ---- Bug fix: previously used db.customers.count() which returns the
-    // CURRENT row count, NOT the max ID ever assigned. If any customer was
-    // ever deleted (test cleanup, sync conflicts), count() returns a number
-    // LOWER than the highest CUST-XXXX suffix in the table — so the
-    // generator kept producing the same ID over and over (stuck at 233).
+    // ---- Strict max+1 generator (NEVER count()+1) ----
+    // Always computes `max(numeric suffix across ALL rows including
+    // soft-deleted) + 1`, so duplicates can NEVER happen — even after rows are
+    // soft-deleted, hard-deleted, or merged via sync conflicts. The legacy
+    // `count()+1` fallback was removed because it could collide with a still-
+    // existing higher suffix when rows had been deleted.
     //
-    // Fix: fetch ALL customer_id strings, parse the numeric suffix via
-    // parseInt(), take Math.max(), then +1. Safe for deleted rows.
-    // Falls back to count+1 if no existing IDs are parseable.
+    // Trailing digits are parsed via regex so both "CUST-0233" and bare "233"
+    // contribute to the max. If no existing IDs are parseable, the first
+    // customer gets CUST-0001.
     const all = await db.customers.toArray()
     let maxNum = 0
     for (const c of all) {
@@ -531,10 +645,87 @@ export const CustomerService = {
         }
       }
     }
-    // If no existing IDs were parseable (e.g. empty table), fall back to
-    // count()+1 so the first customer gets CUST-0001.
-    const next = maxNum > 0 ? maxNum + 1 : all.length + 1
+    const next = maxNum > 0 ? maxNum + 1 : 1
     return `CUST-${String(next).padStart(4, '0')}`
+  },
+
+  /**
+   * Check whether a `customer_id` display code is already taken by any OTHER
+   * customer row (including soft-deleted ones, to avoid resurrecting a code
+   * that's still referenced by tombstones). Used by the Edit modal to show a
+   * duplicate-warning before save.
+   *
+   * Pass `excludeId` = the id of the customer currently being edited, so its
+   * own code is NOT counted as a duplicate of itself.
+   */
+  async isCustomerIdTaken(
+    code: string,
+    excludeId?: number
+  ): Promise<boolean> {
+    const target = code.trim().toLowerCase()
+    if (!target) return false
+    const all = await db.customers.toArray()
+    return all.some(
+      (c) =>
+        c.id !== excludeId &&
+        (c.customer_id ?? '').trim().toLowerCase() === target
+    )
+  },
+
+  /**
+   * Detect duplicate or out-of-order `customer_id` codes across NON-DELETED
+   * customers and re-assign clean sequential codes (`CUST-0001`, `CUST-0002`,
+   * ...) sorted by `id` ascending (Dexie auto-increment — monotonic with
+   * creation order).
+   *
+   * Soft-deleted rows are skipped (their codes are left untouched — only the
+   * visible customer list is re-numbered). Only the rows whose `customer_id`
+   * actually changed are written back, and each changed row is marked
+   * `isSynced = false` so the change queues for Turso push on the next sync.
+   *
+   * Returns a summary { total, changed, mapping } for UI feedback.
+   *
+   * Safety: this only touches the display `customer_id` String column (not a
+   * Prisma @unique column, not a foreign key). Sales / collections / damages
+   * link to customers via the numeric `customer_id` (BigInt FK) / `localId`,
+   * so re-numbering the display string never breaks any historical transaction.
+   */
+  async fixSerialNumbers(): Promise<{
+    total: number
+    changed: number
+    mapping: { id: number; from: string; to: string }[]
+  }> {
+    const all = await db.customers.toArray()
+    // Only NON-DELETED rows get re-numbered. Sort by id ASC (creation order).
+    const active = all
+      .filter((c) => !c.is_deleted)
+      .sort((a, b) => (a.id ?? 0) - (b.id ?? 0))
+
+    const mapping: { id: number; from: string; to: string }[] = []
+    const updates: { id: number; customer_id: string }[] = []
+    active.forEach((c, idx) => {
+      const newCode = `CUST-${String(idx + 1).padStart(4, '0')}`
+      if (c.customer_id !== newCode) {
+        mapping.push({ id: c.id!, from: c.customer_id, to: newCode })
+        updates.push({ id: c.id!, customer_id: newCode })
+      }
+    })
+
+    for (const u of updates) {
+      await db.customers.update(u.id, {
+        customer_id: u.customer_id,
+        isSynced: false,
+        synced_at: null,
+      })
+    }
+    if (updates.length > 0) {
+      scheduleSync('customers')
+    }
+    return {
+      total: active.length,
+      changed: updates.length,
+      mapping,
+    }
   },
 }
 

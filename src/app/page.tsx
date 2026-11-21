@@ -251,20 +251,43 @@ export default function Home() {
     <div className="flex min-h-screen bg-background">
       {/* ---------- Sidebar ---------- */}
       {/*
-        Upgrade 1: Collapsible / Auto-Hide Sidebar.
-        - Mobile (below lg): drawer pattern with overlay (unchanged).
-        - Desktop (lg+): when `sidebarCollapsed` is true, the sidebar slides
-          out via `-translate-x-full` and `lg:w-0` so it no longer occupies
-          layout space, letting the main content expand to 100% width.
-        - `transition-all` gives a smooth slide animation on both platforms.
+        Sticky full-height sidebar (desktop) + drawer (mobile).
+
+        - Mobile (below lg): drawer pattern with overlay (unchanged). The
+          aside uses `fixed inset-y-0 left-0 z-50` so it floats above the
+          page and slides in/out via -translate-x-full / translate-x-0.
+        - Desktop (lg+): the aside is `sticky top-0 h-screen overflow-y-auto
+          shrink-0` so it pins to the viewport while the main content area
+          scrolls independently. This eliminates the huge blank white column
+          that appeared on long pages (e.g. Customer Master) when the static
+          aside stretched to match the main column's height and the inner
+          nav scrolled out of view.
+
+          When `sidebarCollapsed` is true, the aside slides out via
+          `-translate-x-full lg:w-0 lg:border-0 lg:overflow-hidden` so it
+          no longer occupies layout space, letting the main content expand
+          to 100% width (handled by the `main-content-fullwidth` class on
+          the inner wrapper).
+
+        The `lg:sticky` + `lg:top-0` + `lg:h-screen` + `lg:overflow-y-auto`
+        + `lg:shrink-0` combination is what makes the sidebar stick. The
+        mobile `fixed` positioning is preserved by keeping the base classes
+        and only switching to sticky at the `lg:` breakpoint.
       */}
       <aside
         className={cn(
-          'no-print fixed inset-y-0 left-0 z-50 w-64 transform border-r border-border bg-sidebar transition-all lg:static lg:transition-all',
+          'no-print fixed inset-y-0 left-0 z-50 w-64 transform border-r border-border bg-sidebar transition-all',
           // Mobile drawer: open / closed
           sidebarOpen ? 'translate-x-0' : '-translate-x-full',
-          // Desktop: hidden when collapsed; visible when expanded
-          sidebarCollapsed ? 'lg:-translate-x-full lg:w-0 lg:border-0 lg:overflow-hidden' : 'lg:translate-x-0'
+          // Desktop: sticky full-height sidebar that pins to the viewport.
+          // `lg:static` is intentionally NOT used here — sticky requires the
+          // element to remain in normal flow (not fixed) but still be
+          // position:sticky, which works because we drop `fixed` at lg:.
+          // When collapsed, slide it out and zero its width so it no longer
+          // takes layout space.
+          sidebarCollapsed
+            ? 'lg:sticky lg:top-0 lg:z-40 lg:h-screen lg:w-0 lg:shrink-0 lg:-translate-x-full lg:border-0 lg:overflow-hidden'
+            : 'lg:sticky lg:top-0 lg:z-40 lg:h-screen lg:shrink-0 lg:translate-x-0 lg:overflow-y-auto'
         )}
       >
         <div className="flex h-16 items-center gap-2 border-b border-sidebar-border px-5">
