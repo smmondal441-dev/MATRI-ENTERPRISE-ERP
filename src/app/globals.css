@@ -299,22 +299,30 @@ table thead th {
     display: table-cell !important;
   }
 
-  /* The printable area itself — compact A5/A4 memo styling */
+  /* The printable area itself — compact Half-A4 / A5 / A4 memo styling.
+   *
+   * max-width: 200mm accommodates Half-A4 landscape (210mm − 10mm margins
+   * = 200mm printable). For A5 portrait / A4, the on-screen preview
+   * constrains via inline style on the container, but in print mode this
+   * max-width ensures the landscape sheet is fully used.
+   *
+   * Typography is tightened (9px base, 8.5px tables) so a 5–12 item
+   * invoice fits cleanly on a single Half-A4 (210×148mm) sheet. */
   .print-area,
   #printable-invoice,
   #printable-dsr {
     position: static !important;
     margin: 0 !important;
-    padding: 4mm 5mm !important;
+    padding: 3mm 5mm !important;
     width: auto !important;
-    max-width: 148mm !important;
+    max-width: 200mm !important;
     box-shadow: none !important;
     border: none !important;
     border-radius: 0 !important;
     background: #ffffff !important;
     color: #000000 !important;
-    font-size: 9.5px !important;
-    line-height: 1.25 !important;
+    font-size: 9px !important;
+    line-height: 1.2 !important;
   }
 
   /* Make all colors solid black for printers without grayscale */
@@ -331,7 +339,8 @@ table thead th {
     border-color: #000000 !important;
   }
 
-  /* Re-apply visible thin borders on memo table cells */
+  /* Re-apply visible thin borders on memo table cells — tightened padding
+   * for Half-A4 single-page fit. */
   .print-area .memo-table th,
   .print-area .memo-table td,
   #printable-invoice .memo-table th,
@@ -339,7 +348,15 @@ table thead th {
   #printable-dsr .memo-table th,
   #printable-dsr .memo-table td {
     border: 0.5pt solid #000000 !important;
-    padding: 1.5pt 3pt !important;
+    padding: 1pt 2.5pt !important;
+    font-size: 8.5px !important;
+  }
+  /* Memo table headers slightly bolder but still compact */
+  .print-area .memo-table th,
+  #printable-invoice .memo-table th,
+  #printable-dsr .memo-table th {
+    font-size: 8.5px !important;
+    padding: 1.5pt 2.5pt !important;
   }
 
   /* Avoid breaking rows across pages */
@@ -362,27 +379,18 @@ table thead th {
   }
 
   /* --------------------------------------------------------------------------
-   * Page sizing — A5 portrait is the primary target.
-   * 5mm margin gives maximum printable area while keeping clean edges.
+   * Page sizing — default is Half-A4 landscape (210mm × 148mm), the Indian
+   * FMCG standard when cutting an A4 sheet horizontally in half.
    *
-   * For A4 paper users: the memo (148mm wide × ~190mm tall) fits in the top
-   * half of an A4 sheet (210mm × 297mm). To print two memos on one A4:
-   *   1. Set printer paper to A4, orientation Portrait.
-   *   2. Print the first invoice (appears at top).
-   *   3. Re-feed the same sheet and print the second invoice — it will land
-   *      on the bottom half naturally because the memo is shorter than A4/2.
-   *
-   * Alternatively, the browser print dialog supports "Pages per sheet: 2"
-   * which places two A5 pages side-by-side or stacked on one A4.
+   * The PrintableInvoice / PrintableDSR components inject a dynamic
+   * <style id="print-page-style"> element on mount with the correct @page
+   * rule for the user's selected paper size (half-a4 / a5-portrait / a4),
+   * and remove it on unmount. The default here is the fallback when no
+   * dynamic style has been injected yet.
    * ------------------------------------------------------------------------ */
   @page {
     margin: 5mm;
-    size: A5 portrait;
-  }
-  /* A4 fallback — printer auto-selects if A5 unavailable */
-  @page a4 {
-    margin: 8mm;
-    size: A4 portrait;
+    size: A5 landscape;
   }
 }
 

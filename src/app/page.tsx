@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { BackupService } from '@/lib/services/repository'
+import { BackupService, SaleService } from '@/lib/services/repository'
 import { pullFromServer, isDataStale } from '@/lib/services/sync'
 import type { LucideIcon } from 'lucide-react'
 import {
@@ -23,6 +23,7 @@ import {
   Recycle,
   PanelLeftClose,
   PanelLeftOpen,
+  PackageSearch,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
@@ -36,6 +37,7 @@ import { Collections } from '@/components/erp/modules/Collections'
 import { Inventory } from '@/components/erp/modules/Inventory'
 import { GstReports } from '@/components/erp/modules/GstReports'
 import { MonthlyBillSummary } from '@/components/erp/modules/MonthlyBillSummary'
+import { ProductWiseSales } from '@/components/erp/modules/ProductWiseSales'
 import { Settings as SettingsModule } from '@/components/erp/modules/Settings'
 import { Damages } from '@/components/erp/modules/Damages'
 import { StockReturns } from '@/components/erp/modules/StockReturns'
@@ -55,6 +57,7 @@ export type ModuleKey =
   | 'returns'
   | 'gst-reports'
   | 'monthly-bills'
+  | 'product-sales'
   | 'recycle-bin'
   | 'settings'
 
@@ -78,6 +81,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'returns', label: 'Stock Returns', icon: Undo2, group: 'Stock' },
   { key: 'gst-reports', label: 'GST & Tax Reports', icon: FileText, group: 'Reports' },
   { key: 'monthly-bills', label: 'Monthly Bill Summary', icon: CalendarRange, group: 'Reports' },
+  { key: 'product-sales', label: 'Product-Wise Sales', icon: PackageSearch, group: 'Reports' },
   { key: 'recycle-bin', label: 'Recycle Bin', icon: Recycle, group: 'System' },
   { key: 'settings', label: 'Settings & Backup', icon: Settings, group: 'System' },
 ]
@@ -189,6 +193,25 @@ export default function Home() {
         }
       }
 
+      // ---- Auto-dedup ghost sale_items on every startup ----
+      // Past edits before the soft-delete fix left duplicate ghost rows on
+      // some invoices. Running deduplicateSaleItems() on startup (after the
+      // pull completes) ensures all bills and ProductWiseSales immediately
+      // reflect clean, non-duplicated quantities without requiring manual
+      // action. Fire-and-forget — never blocks the boot. Idempotent: running
+      // it twice does nothing the second time.
+      SaleService.deduplicateSaleItems()
+        .then((result) => {
+          if (result.ghostsRemoved > 0) {
+            console.log(
+              `[boot] Auto-dedup: removed ${result.ghostsRemoved} ghost item(s) across ${result.salesRecomputed} invoice(s).`
+            )
+          }
+        })
+        .catch((e) => {
+          console.warn('[boot] Auto-dedup failed:', e?.message ?? e)
+        })
+
       setBooted(true)
     })()
   }, [])
@@ -227,6 +250,8 @@ export default function Home() {
         return <GstReports />
       case 'monthly-bills':
         return <MonthlyBillSummary />
+      case 'product-sales':
+        return <ProductWiseSales />
       case 'recycle-bin':
         return <RecycleBin />
       case 'settings':

@@ -1,7 +1,14 @@
 'use client'
 
-import { useMemo } from 'react'
+import { useMemo, useState, useEffect } from 'react'
 import { Button } from '@/components/ui/button'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Printer, X } from 'lucide-react'
 import { formatINR, formatNumber, formatDate } from '@/lib/utils/format'
 import type { Sale, Customer } from '@/lib/db/dexie'
@@ -24,7 +31,59 @@ interface PrintableDSRProps {
   onClose: () => void
 }
 
+// ---- Paper size options (shared with PrintableInvoice) ----
+type PaperSize = 'half-a4' | 'a5-portrait' | 'a4'
+
+const PAPER_PREVIEW_WIDTH: Record<PaperSize, string> = {
+  'half-a4': '200mm',
+  'a5-portrait': '148mm',
+  'a4': '190mm',
+}
+
+const PAPER_PAGE_CSS: Record<PaperSize, string> = {
+  'half-a4': '@media print { @page { margin: 5mm; size: A5 landscape; } }',
+  'a5-portrait': '@media print { @page { margin: 5mm; size: A5 portrait; } }',
+  'a4': '@media print { @page { margin: 8mm; size: A4 portrait; } }',
+}
+
+function getSavedPaperSize(): PaperSize {
+  try {
+    const saved = localStorage.getItem('matri.invoice.paperSize')
+    if (saved === 'half-a4' || saved === 'a5-portrait' || saved === 'a4') {
+      return saved
+    }
+  } catch {
+    // localStorage may be disabled — fall through to default
+  }
+  return 'half-a4'
+}
+
 export function PrintableDSR({ sales, customers, date, onClose }: PrintableDSRProps) {
+  // ---- Paper size state (shared localStorage key with PrintableInvoice) ----
+  const [paperSize, setPaperSize] = useState<PaperSize>(getSavedPaperSize)
+
+  // Inject the dynamic <style id="print-page-style"> element with the correct
+  // @page rule. Removed on unmount so it doesn't leak into other print contexts.
+  useEffect(() => {
+    const styleId = 'print-page-style'
+    let el = document.getElementById(styleId) as HTMLStyleElement | null
+    if (!el) {
+      el = document.createElement('style')
+      el.id = styleId
+      document.head.appendChild(el)
+    }
+    el.textContent = PAPER_PAGE_CSS[paperSize]
+    try {
+      localStorage.setItem('matri.invoice.paperSize', paperSize)
+    } catch {
+      // localStorage may be disabled — silently ignore
+    }
+    return () => {
+      const removed = document.getElementById(styleId)
+      if (removed) removed.remove()
+    }
+  }, [paperSize])
+
   // ---- O(1) customer name lookup map ----
   // Keyed by String(c.id) so it works whether the IndexedDB id is a number
   // (Dexie auto-increment) or a BigInt-stringified value pulled from Turso.
@@ -53,8 +112,19 @@ export function PrintableDSR({ sales, customers, date, onClose }: PrintableDSRPr
   return (
     <div className="print-modal-root no-print-bg fixed inset-0 z-[100] flex items-start justify-center overflow-y-auto bg-black/50 p-4">
       <div className="my-4 w-full max-w-3xl">
-        {/* Action bar */}
-        <div className="no-print mb-2 flex items-center justify-end gap-2">
+        {/* Action bar — paper-size selector + Print / Close */}
+        <div className="no-print mb-2 flex flex-wrap items-center justify-end gap-2">
+          <span className="text-xs text-muted-foreground">Paper:</span>
+          <Select value={paperSize} onValueChange={(v) => setPaperSize(v as PaperSize)}>
+            <SelectTrigger className="h-8 w-[210px] text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="half-a4">Half-A4 Landscape (210×148mm)</SelectItem>
+              <SelectItem value="a5-portrait">A5 Portrait (148×210mm)</SelectItem>
+              <SelectItem value="a4">Full A4 (210×297mm)</SelectItem>
+            </SelectContent>
+          </Select>
           <Button variant="outline" onClick={() => window.print()}>
             <Printer className="mr-1 h-4 w-4" /> Print
           </Button>
@@ -67,7 +137,7 @@ export function PrintableDSR({ sales, customers, date, onClose }: PrintableDSRPr
         <div
           id="printable-dsr"
           className="print-area memo-slip rounded-lg bg-white font-sans text-black"
-          style={{ maxWidth: '190mm', padding: '8mm 10mm' }}
+          style={{ maxWidth: PAPER_PREVIEW_WIDTH[paperSize], padding: '6mm 8mm' }}
         >
           {/* ---------- HEADER ---------- */}
           <div className="border-b-2 border-black pb-3 text-center">

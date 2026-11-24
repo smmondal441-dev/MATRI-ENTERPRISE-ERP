@@ -97,10 +97,13 @@ export function Inventory() {
   const [editRow, setEditRow] = useState<InventoryRow | null>(null)
 
   // ---- Auto-populated dropdown options (derived from existing products) ----
+  // Normalized with .trim() so trailing spaces don't create duplicate
+  // dropdown entries (e.g. "Manpasand" vs "Manpasand ").
   const companies = useMemo(() => {
     const set = new Set<string>()
     ;(inventory ?? []).forEach((r) => {
-      if (r.product.company_name) set.add(r.product.company_name)
+      const name = (r.product.company_name ?? '').trim()
+      if (name) set.add(name)
     })
     return Array.from(set).sort((a, b) => a.localeCompare(b))
   }, [inventory])
@@ -108,12 +111,15 @@ export function Inventory() {
   const categories = useMemo(() => {
     const set = new Set<string>()
     ;(inventory ?? []).forEach((r) => {
-      if (r.product.category) set.add(r.product.category)
+      const name = (r.product.category ?? '').trim()
+      if (name) set.add(name)
     })
     return Array.from(set).sort((a, b) => a.localeCompare(b))
   }, [inventory])
 
-  // ---- Real-time search: Product Name, SKU, or HSN Code (per spec) ----
+  // ---- Real-time search: Product Name, SKU, HSN Code, OR Company Name ----
+  // Company name matching is case-insensitive so searching "manpasand" finds
+  // "Manpasand" products too.
   const searched = useMemo(() => {
     const q = search.trim().toLowerCase()
     if (!q) return inventory ?? []
@@ -121,20 +127,27 @@ export function Inventory() {
       (row) =>
         row.product.name.toLowerCase().includes(q) ||
         row.product.sku.toLowerCase().includes(q) ||
-        row.product.hsn_code.toLowerCase().includes(q)
+        row.product.hsn_code.toLowerCase().includes(q) ||
+        (row.product.company_name ?? '').toLowerCase().includes(q)
     )
   }, [inventory, search])
 
   // ---- Apply the new dropdown filters on top of the search result ----
+  // Company + Category filters compare case-insensitively (trim +
+  // toLowerCase) so trailing spaces or casing differences never break the
+  // match (root cause of the original Company filter bug).
   const dropdownFiltered = useMemo(() => {
+    const companyKey = companyFilter !== 'all' ? companyFilter.trim().toLowerCase() : 'all'
+    const categoryKey = categoryFilter !== 'all' ? categoryFilter.trim().toLowerCase() : 'all'
     return searched.filter((row) => {
-      if (companyFilter !== 'all' && row.product.company_name !== companyFilter)
-        return false
-      if (
-        categoryFilter !== 'all' &&
-        (row.product.category ?? '') !== categoryFilter
-      )
-        return false
+      if (companyKey !== 'all') {
+        const rowCompany = (row.product.company_name ?? '').trim().toLowerCase()
+        if (rowCompany !== companyKey) return false
+      }
+      if (categoryKey !== 'all') {
+        const rowCategory = (row.product.category ?? '').trim().toLowerCase()
+        if (rowCategory !== categoryKey) return false
+      }
       // Type filter: legacy rows (is_loose === undefined) read as Packaged.
       if (typeFilter === 'packaged' && Boolean(row.product.is_loose)) return false
       if (typeFilter === 'loose' && !Boolean(row.product.is_loose)) return false

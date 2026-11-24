@@ -1205,8 +1205,23 @@ export const SaleService = {
             })
           }
         }
-        // ---- Step 3: delete old sale_items ----
-        await db.sale_items.where('sale_id').equals(saleId).delete()
+        // ---- Step 3: soft-delete old sale_items (NOT physical delete) ----
+        // CRITICAL FIX: previously this called `.delete()` which physically
+        // removed the old sale_items. The sync engine finds pending rows via
+        // `isSynced !== true` — a physically deleted row is simply gone and
+        // never gets pushed to Turso. So Turso kept the old items, and on the
+        // next pull they came back and merged with the new items, causing
+        // duplicate line items in the invoice detail (e.g. INV-826).
+        //
+        // Fix: soft-delete (`is_deleted: true, isSynced: false`) instead. The
+        // existing upsert path pushes the tombstone to Turso (SaleItem.isDeleted
+        // is a Prisma Boolean column), and the display filters
+        // (SaleService.get / itemsBySale already filter `!si.is_deleted`) skip
+        // them. Stock was already restored in Step 2 above.
+        await db.sale_items
+          .where('sale_id')
+          .equals(saleId)
+          .modify({ is_deleted: true, isSynced: false, synced_at: null })
         // ---- Step 4: update sale header in place ----
         await db.sales.update(saleId, {
           invoice_no: draft.invoice_no,
@@ -1362,6 +1377,228 @@ export const SaleService = {
     })
     scheduleSync('sales')
   },
+
+  // --------------------------------------------------------------------------
+  // deduplicateSaleItems() — one-click cleanup of ghost duplicate line items
+  // --------------------------------------------------------------------------
+  // Past edits before the soft-delete fix (when `update()` physically deleted
+  // old sale_items via .delete()) left 2x/3x duplicate ghost rows on some
+  // invoices. The ghosts were never pushed to Turso as tombstones, so a re-pull
+  // brought them back and inflated totals (e.g. INV-847 showing 1,200 Pcs
+  // instead of 400 Pcs).
+  //
+  // This method:
+  //   1. Scans ALL active (!is_deleted) sale_items, grouped by sale_id.
+  //   2. Within each sale, groups by product_id. Whenever an invoice has
+  //      more than 1 active row for the same product_id, keeps ONLY the
+  //      latest row (highest id = most recent edit) and soft-deletes the
+  //      older duplicate ghost row(s). This handles BOTH identical
+  //      duplicates (e.g. Atta 1kg twice at ₹44) AND rate/qty-edited
+  //      duplicates (e.g. Sooji 500g at ₹26 and ₹27 — the older ₹26 row
+  //      is soft-deleted, keeping the latest ₹27 row).
+  //   3. Soft-deletes the ghosts (is_deleted: true, isSynced: false,
+  //      synced_at: null) so the tombstones propagate to Turso via the
+  //      existing dynamicUpsert() push path.
+  //   4. Recalculates the parent sale's subtotal / cgst / sgst / total_amount
+  //      / total_profit / total_margin_percent from the remaining clean
+  //      items so the header matches the clean items 100%.
+  //   5. Calls scheduleSync('sales') + scheduleSync('sale_items') so Turso
+  //      is cleaned permanently.
+  //
+  // Also triggered automatically on app startup (page.tsx boot sequence)
+  // so all existing bills and ProductWiseSales immediately reflect clean,
+  // non-duplicated quantities without requiring manual action.
+  //
+  // Returns a summary { salesScanned, ghostsRemoved, salesRecomputed } for
+  // UI feedback.
+  // --------------------------------------------------------------------------
+  async deduplicateSaleItems(): Promise<{
+    salesScanned: number
+    ghostsRemoved: number
+    salesRecomputed: number
+  }> {
+    let ghostsRemoved = 0
+    let salesRecomputed = 0
+    const allItems = await db.sale_items.toArray()
+    // Group active items by sale_id
+    const bySale = new Map<number, typeof allItems>()
+    for (const it of allItems) {
+      if (it.is_deleted) continue
+      const sid = it.sale_id
+      let arr = bySale.get(sid)
+      if (!arr) {
+        arr = []
+        bySale.set(sid, arr)
+      }
+      arr.push(it)
+    }
+
+    for (const [sid, items] of bySale.entries()) {
+      // ---- Group by product_id within this sale ----
+      // Whenever an invoice has more than 1 active row for the same
+      // product_id, keep ONLY the latest row (highest id) and soft-delete
+      // the older duplicate ghost row(s). This handles BOTH identical
+      // duplicates (e.g. Atta 1kg twice at ₹44 — older row removed) AND
+      // rate/qty-edited duplicates (e.g. Sooji 500g at ₹26 and ₹27 — the
+      // older ₹26 row is soft-deleted, keeping the latest ₹27 row).
+      const byProduct = new Map<number, typeof items>()
+      for (const it of items) {
+        const pid = it.product_id
+        let arr = byProduct.get(pid)
+        if (!arr) {
+          arr = []
+          byProduct.set(pid, arr)
+        }
+        arr.push(it)
+      }
+
+      const ghostIds: number[] = []
+      for (const [, productItems] of byProduct.entries()) {
+        if (productItems.length <= 1) continue
+        // Sort by id ascending; keep the LAST (highest id = latest edit);
+        // soft-delete all the older ones.
+        productItems.sort((a, b) => (a.id ?? 0) - (b.id ?? 0))
+        for (let i = 0; i < productItems.length - 1; i++) {
+          if (productItems[i].id != null) {
+            ghostIds.push(productItems[i].id!)
+          }
+        }
+      }
+
+      if (ghostIds.length === 0) continue
+
+      // Soft-delete the ghosts (tombstones propagate to Turso)
+      await db.sale_items.bulkUpdate(
+        ghostIds.map((id) => ({
+          key: id,
+          changes: { is_deleted: true, isSynced: false, synced_at: null },
+        }))
+      )
+      ghostsRemoved += ghostIds.length
+
+      // Recalculate parent sale totals from the remaining clean items
+      const cleanItems = items.filter(
+        (it) => it.id != null && !ghostIds.includes(it.id)
+      )
+      const subtotal = cleanItems.reduce((s, it) => s + (it.taxable_amount || 0), 0)
+      const cgst = cleanItems.reduce((s, it) => s + (it.cgst || 0), 0)
+      const sgst = cleanItems.reduce((s, it) => s + (it.sgst || 0), 0)
+      const totalAmount = cleanItems.reduce((s, it) => s + (it.total || 0), 0)
+      const totalProfit = cleanItems.reduce((s, it) => s + (it.item_profit || 0), 0)
+      const totalMargin =
+        totalAmount > 0 ? (totalProfit / totalAmount) * 100 : 0
+
+      await db.sales.update(sid, {
+        subtotal,
+        cgst,
+        sgst,
+        total_amount: totalAmount,
+        total_profit: totalProfit,
+        total_margin_percent: totalMargin,
+        isSynced: false,
+        synced_at: null,
+      })
+      salesRecomputed += 1
+    }
+
+    if (ghostsRemoved > 0) {
+      scheduleSync('sales')
+      scheduleSync('sale_items')
+    }
+    return {
+      salesScanned: bySale.size,
+      ghostsRemoved,
+      salesRecomputed,
+    }
+  },
+
+  // --------------------------------------------------------------------------
+  // recalculateProfitsFromProductRates() — refresh historical profit from
+  // the current Product Master purchase rates.
+  // --------------------------------------------------------------------------
+  // If a product's purchase rate was corrected in Product Master (e.g. wrong
+  // cost entered initially), all past bills still carry the old
+  // `purchase_rate` snapshot on each sale_item. This method refreshes every
+  // active sale_item's `purchase_rate` from the current Product Master
+  // (`getPurchaseRatePerPiece`), recomputes `item_profit` and
+  // `item_margin_percent`, and updates the parent sale's `total_profit` /
+  // `total_margin_percent`. Marks each changed sale + its items
+  // `isSynced: false` so the corrections propagate to Turso.
+  //
+  // Returns { salesUpdated, itemsUpdated } for UI feedback.
+  // --------------------------------------------------------------------------
+  async recalculateProfitsFromProductRates(): Promise<{
+    salesUpdated: number
+    itemsUpdated: number
+  }> {
+    let salesUpdated = 0
+    let itemsUpdated = 0
+    const allSales = (await db.sales.toArray()).filter((s) => !s.is_deleted)
+    const allItems = await db.sale_items.toArray()
+    const allProducts = await db.products.toArray()
+    const productMap = new Map<number, Product>()
+    for (const p of allProducts) {
+      if (p.id != null) productMap.set(p.id, p)
+    }
+
+    for (const sale of allSales) {
+      if (sale.id == null) continue
+      const items = allItems.filter(
+        (it) => it.sale_id === sale.id && !it.is_deleted
+      )
+      if (items.length === 0) continue
+
+      let anyItemChanged = false
+      let totalProfit = 0
+      for (const it of items) {
+        const prod = productMap.get(it.product_id)
+        if (!prod) {
+          // Product deleted — keep the old snapshot, can't recompute.
+          totalProfit += it.item_profit || 0
+          continue
+        }
+        const newPurchaseRate = getPurchaseRatePerPiece(prod)
+        const newItemProfit =
+          (it.rate - newPurchaseRate) * (it.quantity_pcs || 0)
+        const newItemMargin =
+          it.total > 0 ? (newItemProfit / it.total) * 100 : 0
+        totalProfit += newItemProfit
+        // Only write if something actually changed (avoid noise)
+        if (
+          Math.abs((it.purchase_rate || 0) - newPurchaseRate) > 0.0001 ||
+          Math.abs((it.item_profit || 0) - newItemProfit) > 0.01
+        ) {
+          await db.sale_items.update(it.id!, {
+            purchase_rate: newPurchaseRate,
+            item_profit: newItemProfit,
+            item_margin_percent: newItemMargin,
+            isSynced: false,
+            synced_at: null,
+          })
+          itemsUpdated += 1
+          anyItemChanged = true
+        }
+      }
+
+      if (anyItemChanged || Math.abs((sale.total_profit || 0) - totalProfit) > 0.01) {
+        const totalMargin =
+          sale.total_amount > 0 ? (totalProfit / sale.total_amount) * 100 : 0
+        await db.sales.update(sale.id, {
+          total_profit: totalProfit,
+          total_margin_percent: totalMargin,
+          isSynced: false,
+          synced_at: null,
+        })
+        salesUpdated += 1
+      }
+    }
+
+    if (salesUpdated > 0 || itemsUpdated > 0) {
+      scheduleSync('sales')
+      scheduleSync('sale_items')
+    }
+    return { salesUpdated, itemsUpdated }
+  },
 }
 
 // ----------------------------------------------------------------------------
@@ -1391,6 +1628,38 @@ export const CollectionService = {
       isSynced: false,
       synced_at: null,
     })
+    scheduleSync('collections')
+    return id
+  },
+
+  /**
+   * Update an existing collection record. Accepts a Partial<Collection> patch
+   * so the caller can update any subset of fields (date, amount, payment_mode,
+   * notes, bill_allocations). Preserves any field NOT in the patch.
+   *
+   * Marks the row `isSynced = false` so it queues for Turso push on the next
+   * sync cycle, and calls `scheduleSync('collections')` to trigger the
+   * background push. The live `useCollections()` / `useDues()` /
+   * `useBillDues()` queries auto-refresh on the Dexie write, so Customer Dues
+   * and Bill Allocation balances update immediately.
+   *
+   * `bill_allocations`: when the caller passes a new array, it replaces the
+   * old one entirely. Pass `undefined` (or omit the key) to preserve the
+   * existing allocations unchanged.
+   */
+  async update(
+    id: number,
+    patch: Partial<Omit<Collection, 'id' | 'created_at'>>
+  ): Promise<number> {
+    const updatePayload: Partial<Collection> = { ...patch }
+    // Normalize business date to YYYY-MM-DD if present.
+    if (patch.date !== undefined) {
+      updatePayload.date = isoBusinessDate(patch.date)
+    }
+    // Mark as un-synced so the SyncService re-pushes the updated collection.
+    updatePayload.isSynced = false
+    updatePayload.synced_at = null
+    await db.collections.update(id, updatePayload)
     scheduleSync('collections')
     return id
   },
@@ -1594,6 +1863,14 @@ export interface CustomerDues {
   credit_sales: number
   sales_returns: number // credit value returned by customer
   collections: number
+  // Opening-balance-specific collections: sum of bill_allocations[].amount
+  // across all this customer's collections where allocation.sale_id === 0
+  // (the synthetic "OPENING-BAL" pseudo-bill). Lets the UI show the opening
+  // due being cleared line-by-line, separate from sales collections.
+  opening_collections: number
+  // Remaining Opening Due = max(0, opening_balance - opening_collections).
+  // Drops to ₹0 as soon as the opening balance is fully collected.
+  remaining_opening_due: number
   closing_dues: number
 }
 
@@ -1616,20 +1893,45 @@ export const DuesService = {
           (s) => String(s.customer_id) === cid && s.payment_mode === 'Credit'
         )
         .reduce((sum, s) => sum + s.total_amount, 0)
+      // Total collections for this customer (lump-sum + bill-allocated).
       const coll = collections
         .filter((col) => String(col.customer_id) === cid)
         .reduce((sum, col) => sum + col.amount, 0)
+      // Opening-balance collections: sum of bill_allocations[].amount where
+      // allocation.sale_id === 0 (the synthetic "OPENING-BAL" pseudo-bill).
+      // This is the portion of collected payments explicitly allocated
+      // against the customer's opening_balance.
+      const openingColl = collections
+        .filter((col) => String(col.customer_id) === cid)
+        .reduce((sum, col) => {
+          const allocs = col.bill_allocations ?? []
+          return (
+            sum +
+            allocs
+              .filter((a) => Number(a.sale_id) === 0)
+              .reduce((s, a) => s + (Number(a.amount) || 0), 0)
+          )
+        }, 0)
       // Sales returns credit the customer's outstanding dues
       const returns = salesReturns
         .filter((sr) => String(sr.customer_id) === cid)
         .reduce((sum, sr) => sum + sr.total_amount, 0)
+      // Net Due = opening + credit sales - collections - returns.
+      // Floored at 0 so fully-settled customers show ₹0 (Cleared) instead
+      // of a negative number when overpaid.
+      const closingDues = Math.max(
+        0,
+        c.opening_balance + creditSales - coll - returns
+      )
       return {
         customer: c,
         opening_balance: c.opening_balance,
         credit_sales: creditSales,
         sales_returns: returns,
         collections: coll,
-        closing_dues: c.opening_balance + creditSales - coll - returns,
+        opening_collections: openingColl,
+        remaining_opening_due: Math.max(0, c.opening_balance - openingColl),
+        closing_dues: closingDues,
       }
     })
   },
@@ -1710,6 +2012,9 @@ export const BillDuesService = {
     // amounts attributed to each bill via sale_id (or against_invoice_no
     // as a fallback when sale_id is null but the invoice_no is set).
     const damages = await db.damages.toArray()
+    // Load the customer record so we can build the synthetic "Opening
+    // Balance" pseudo-bill row at the top of the bill-due list.
+    const customer = await db.customers.get(customerId)
 
     // ---- Credit sales for this customer (exclude soft-deleted) ----
     const creditSales = sales.filter(
@@ -1810,6 +2115,62 @@ export const BillDuesService = {
         remaining_due: remaining,
       }
     })
+
+    // ---- Synthetic "Opening Balance (Previous Due)" pseudo-bill ----
+    // Prepend a synthetic BillDue row for the customer's opening_balance so
+    // the Collection screen's Bill Allocation table shows it as an allocatable
+    // item at the top. This fixes the "Opening Due not clearing" bug: the
+    // user can now allocate collections directly against the opening balance
+    // (sale_id: 0, invoice_no: "OPENING-BAL" inside bill_allocations), and
+    // Auto-FIFO naturally consumes it first.
+    //
+    // The pseudo-bill uses sale_id = 0 (real sale ids start at 1 via ++id, so
+    // 0 never collides). The `sale` field is a minimal stub Sale object so the
+    // existing BillDue interface is satisfied without a schema change.
+    if (customer && customer.opening_balance > 0) {
+      const openingPaid = paidMap.get('0') ?? 0
+      const openingNetPayable = Math.max(
+        0,
+        customer.opening_balance - openingPaid
+      )
+      // Only include the opening row when there's a remaining opening due,
+      // OR when includePaid is true (so history mode still shows it).
+      if (includePaid || openingNetPayable > 0.001) {
+        const openingStubSale: Sale = {
+          id: 0,
+          invoice_no: 'OPENING-BAL',
+          // Use the customer's created_at as a stable date proxy so the row
+          // sorts oldest-first (FIFO) naturally.
+          date: customer.created_at
+            ? customer.created_at.slice(0, 10)
+            : '',
+          customer_id: customer.id!,
+          customer_name: customer.name,
+          payment_mode: 'Credit',
+          subtotal: customer.opening_balance,
+          cgst: 0,
+          sgst: 0,
+          total_amount: customer.opening_balance,
+          total_profit: 0,
+          total_margin_percent: 0,
+          paid_amount: openingPaid,
+          is_deleted: false,
+          created_at: customer.created_at,
+          isSynced: true,
+          synced_at: null,
+        }
+        const openingBill: BillDue = {
+          sale: openingStubSale,
+          invoice_no: 'OPENING-BAL',
+          total_amount: customer.opening_balance,
+          paid_amount: openingPaid,
+          damage_amount: 0,
+          net_payable: openingNetPayable,
+          remaining_due: customer.opening_balance - openingPaid,
+        }
+        rows.unshift(openingBill)
+      }
+    }
 
     // ---- Filter out fully-settled bills unless includePaid ----
     // A bill is "fully settled" when net_payable <= 0 (paid + damage >= total).

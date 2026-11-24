@@ -20,7 +20,7 @@ import {
   todayISO,
   sortByDateDesc,
 } from '@/lib/utils/format'
-import type { Customer } from '@/lib/db/dexie'
+import type { Customer, Collection } from '@/lib/db/dexie'
 import { PageHeader, EmptyState } from '@/components/erp/EmptyState'
 import { Combobox } from '@/components/erp/Combobox'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -42,6 +42,13 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogFooter,
+} from '@/components/ui/dialog'
 import { useToast } from '@/hooks/use-toast'
 import {
   Wallet,
@@ -51,6 +58,7 @@ import {
   AlertTriangle,
   Wand2,
   FileText,
+  Pencil,
 } from 'lucide-react'
 
 export function Collections() {
@@ -64,6 +72,19 @@ export function Collections() {
   // Independent from the customer-wise dues search above.
   const [collectionsSearch, setCollectionsSearch] = useState('')
   const [openCustId, setOpenCustId] = useState<number | null>(null)
+
+  // ---- Edit Collection modal state ----
+  // editCollection holds the Collection row being edited (or null when the
+  // modal is closed). The form fields below are seeded from that row when
+  // the user opens the modal, and saved via CollectionService.update().
+  const [editCollection, setEditCollection] = useState<Collection | null>(null)
+  const [editDate, setEditDate] = useState(todayISO())
+  const [editAmount, setEditAmount] = useState(0)
+  const [editPaymentMode, setEditPaymentMode] = useState<
+    'Cash' | 'Cheque' | 'UPI' | 'Bank'
+  >('Cash')
+  const [editNotes, setEditNotes] = useState('')
+  const [savingEdit, setSavingEdit] = useState(false)
 
   // New collection form
   const [date, setDate] = useState(todayISO())
@@ -107,6 +128,11 @@ export function Collections() {
   // Fills allocations oldest-bill-first until `amount` is exhausted. Uses
   // net_payable (total - paid - damage_adjustment) so damage-adjusted bills
   // get the correct reduced allocation (Task 2 — damage-aware collection).
+  //
+  // The synthetic "Opening Balance (Previous Due)" pseudo-bill (sale_id === 0)
+  // is returned FIRST by BillDuesService.byCustomer() (sorted oldest by
+  // customer.created_at), so FIFO naturally consumes the opening balance
+  // before any real invoice — exactly the desired behavior.
   const autoAllocateFifo = () => {
     if (!billDues || billDues.length === 0) {
       toast({
@@ -234,6 +260,56 @@ export function Collections() {
     if (!confirm('Delete this collection record?')) return
     await CollectionService.remove(id)
     toast({ title: 'Collection deleted' })
+  }
+
+  // ---- Edit Collection handlers ----
+  // Opens the edit modal seeded from the collection row. bill_allocations
+  // are preserved as-is (the modal shows them read-only; to re-allocate the
+  // user can delete + re-create the collection, which is the existing workflow).
+  const openEditCollection = (c: Collection) => {
+    setEditCollection(c)
+    setEditDate(c.date || todayISO())
+    setEditAmount(Number(c.amount) || 0)
+    setEditPaymentMode(c.payment_mode ?? 'Cash')
+    setEditNotes(c.notes ?? '')
+  }
+
+  const closeEditCollection = () => {
+    setEditCollection(null)
+  }
+
+  const saveEditCollection = async () => {
+    if (!editCollection || editCollection.id == null) return
+    if (editAmount <= 0) {
+      toast({ title: 'Invalid amount', variant: 'destructive' })
+      return
+    }
+    setSavingEdit(true)
+    try {
+      await CollectionService.update(editCollection.id, {
+        date: editDate,
+        amount: Number(editAmount) || 0,
+        payment_mode: editPaymentMode,
+        notes: editNotes,
+        // bill_allocations: preserved — not in the patch, so the existing
+        // array stays unchanged. The live useDues()/useBillDues() queries
+        // auto-refresh on the Dexie write, so Customer Dues & Bill Allocation
+        // balances update immediately.
+      })
+      toast({
+        title: 'Collection updated',
+        description: `${editCollection.customer_name} · ${formatINR(editAmount)} (${editPaymentMode})`,
+      })
+      setEditCollection(null)
+    } catch (e) {
+      toast({
+        title: 'Update failed',
+        description: String(e),
+        variant: 'destructive',
+      })
+    } finally {
+      setSavingEdit(false)
+    }
   }
 
   const customerCollections = (customerId: number) =>
@@ -444,15 +520,15 @@ export function Collections() {
                         <TableCell className="text-right text-xs">{formatINR(d.credit_sales)}</TableCell>
                         <TableCell className="text-right text-xs text-emerald-600">{formatINR(d.collections)}</TableCell>
                         <TableCell className="text-right text-xs">
-                          <span
-                            className={
-                              d.closing_dues > 0
-                                ? 'font-semibold text-red-600'
-                                : 'text-emerald-600'
-                            }
-                          >
-                            {formatINR(d.closing_dues)}
-                          </span>
+                          {d.closing_dues > 0 ? (
+                            <span className="font-semibold text-red-600">
+                              {formatINR(d.closing_dues)}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                              ✓ Cleared
+                            </span>
+                          )}
                         </TableCell>
                         <TableCell className="text-right">
                           <Button
@@ -513,12 +589,17 @@ export function Collections() {
                     <TableHead>Against Bills</TableHead>
                     <TableHead>Notes</TableHead>
                     <TableHead className="text-right">Amount</TableHead>
-                    <TableHead></TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {sortedFilteredCollections.slice(0, 200).map((c) => (
-                    <TableRow key={c.id}>
+                    <TableRow
+                      key={c.id}
+                      className="cursor-pointer hover:bg-muted/40"
+                      title="Double-click to edit"
+                      onDoubleClick={() => openEditCollection(c)}
+                    >
                       <TableCell className="text-xs">{formatDate(c.date)}</TableCell>
                       <TableCell className="text-sm">{c.customer_name}</TableCell>
                       <TableCell>
@@ -550,15 +631,33 @@ export function Collections() {
                       <TableCell className="text-right text-sm font-semibold text-emerald-600">
                         {formatINR(c.amount)}
                       </TableCell>
-                      <TableCell>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7 text-destructive"
-                          onClick={() => removeCollection(c.id!)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
+                      <TableCell className="text-right">
+                        <div className="flex justify-end gap-1">
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              openEditCollection(c)
+                            }}
+                            title="Edit"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-destructive"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              removeCollection(c.id!)
+                            }}
+                            title="Delete"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
                       </TableCell>
                     </TableRow>
                   ))}
@@ -580,6 +679,113 @@ export function Collections() {
           onClose={() => setOpenCustId(null)}
         />
       )}
+
+      {/* ---- Edit Collection modal ---- */}
+      <Dialog
+        open={editCollection !== null}
+        onOpenChange={(o) => {
+          if (!o) closeEditCollection()
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Edit Collection</DialogTitle>
+          </DialogHeader>
+          {editCollection && (
+            <div className="space-y-3">
+              {/* Customer context strip (read-only) */}
+              <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong>Customer:</strong> {editCollection.customer_name}
+                  </span>
+                  <span className="text-muted-foreground">
+                    (changing the customer is not supported on edit — delete &
+                    re-create if needed)
+                  </span>
+                </div>
+              </div>
+              <Field label="Date">
+                <Input
+                  type="date"
+                  value={editDate}
+                  onChange={(e) => setEditDate(e.target.value)}
+                />
+              </Field>
+              <Field label="Amount (₹) *">
+                <Input
+                  type="number"
+                  step="0.01"
+                  min={0}
+                  value={editAmount}
+                  onChange={(e) => setEditAmount(Number(e.target.value))}
+                />
+              </Field>
+              <Field label="Payment Mode">
+                <Select
+                  value={editPaymentMode}
+                  onValueChange={(v: 'Cash' | 'Cheque' | 'UPI' | 'Bank') =>
+                    setEditPaymentMode(v)
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="Cash">Cash</SelectItem>
+                    <SelectItem value="UPI">UPI</SelectItem>
+                    <SelectItem value="Cheque">Cheque</SelectItem>
+                    <SelectItem value="Bank">Bank Transfer</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field label="Notes">
+                <Input
+                  value={editNotes}
+                  onChange={(e) => setEditNotes(e.target.value)}
+                />
+              </Field>
+              {/* Read-only summary of existing bill_allocations */}
+              {editCollection.bill_allocations &&
+                editCollection.bill_allocations.length > 0 && (
+                  <div className="rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+                    <div className="font-semibold">
+                      Existing Bill Allocations (preserved on save):
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {editCollection.bill_allocations.map((a, i) => (
+                        <span
+                          key={i}
+                          className="inline-flex items-center gap-1 rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-blue-700"
+                          title={`${formatINR(a.amount)} against ${a.invoice_no}`}
+                        >
+                          <FileText className="h-2.5 w-2.5" />
+                          {a.invoice_no} · {formatINR(a.amount)}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="mt-1 text-[10px] opacity-80">
+                      To re-allocate against different bills, delete this
+                      collection and create a new one with the desired allocation.
+                    </div>
+                  </div>
+                )}
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={closeEditCollection}
+              disabled={savingEdit}
+            >
+              Cancel
+            </Button>
+            <Button onClick={saveEditCollection} disabled={savingEdit}>
+              {savingEdit ? 'Saving…' : 'Save Changes'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
@@ -766,13 +972,15 @@ function BillAllocationTable({
     )
   }
 
-  // No outstanding bills — customer is fully settled or has only cash sales.
+  // No outstanding bills (and no remaining opening balance) — customer is
+  // fully settled. The collection will be recorded as on-account (lump-sum).
   if (billDues.length === 0) {
     return (
       <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
         <FileText className="mr-1 inline h-3.5 w-3.5" />
-        No outstanding credit bills for this customer. The collection will be
-        recorded as <strong>on-account</strong> (lump-sum credit).
+        <strong>Cleared ✓</strong> — this customer has no outstanding credit
+        bills and no remaining opening balance. The collection will be recorded
+        as <strong>on-account</strong> (lump-sum credit).
       </div>
     )
   }
@@ -833,16 +1041,30 @@ function BillAllocationTable({
             {billDues.map((b) => {
               const sid = String(b.sale.id)
               const alloc = allocations[sid] ?? 0
+              // Opening Balance pseudo-bill (sale_id === 0) — render with a
+              // distinct amber style so users can tell it's the previous due,
+              // not a real invoice.
+              const isOpening = Number(b.sale.id) === 0
               // Task 2 — validation now uses net_payable (after damage deduction).
               const remainingAfter = b.net_payable - alloc
               const overBill = alloc > b.net_payable + 0.001
               return (
-                <TableRow key={sid}>
+                <TableRow
+                  key={sid}
+                  className={isOpening ? 'bg-amber-50/60' : ''}
+                >
                   <TableCell className="font-mono text-[10px] font-semibold">
-                    {b.invoice_no}
+                    {isOpening ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-amber-800">
+                        <FileText className="h-3 w-3" />
+                        OPENING-BAL
+                      </span>
+                    ) : (
+                      b.invoice_no
+                    )}
                   </TableCell>
                   <TableCell className="text-[10px] text-muted-foreground">
-                    {formatDate(b.sale.date)}
+                    {isOpening ? 'Previous Due' : formatDate(b.sale.date)}
                   </TableCell>
                   <TableCell className="text-right text-[10px]">
                     {formatINR(b.total_amount)}
@@ -850,7 +1072,7 @@ function BillAllocationTable({
                   <TableCell className="text-right text-[10px] text-emerald-700">
                     {b.paid_amount > 0 ? formatINR(b.paid_amount) : '—'}
                   </TableCell>
-                  {/* Task 2 — Damage adjustment (red, shown only if > 0) */}
+                  {/* Damage adjustment column — opening row never has damage */}
                   <TableCell className="text-right text-[10px]">
                     {b.damage_amount > 0 ? (
                       <span className="font-semibold text-red-600">
@@ -860,12 +1082,14 @@ function BillAllocationTable({
                       <span className="text-muted-foreground">—</span>
                     )}
                   </TableCell>
-                  {/* Task 2 — Net Payable (the headline number for allocation) */}
+                  {/* Net Payable — the headline number for allocation */}
                   <TableCell className="text-right text-[10px]">
                     <span
                       className={
                         b.net_payable > 0
-                          ? 'font-semibold text-blue-700'
+                          ? isOpening
+                            ? 'font-semibold text-amber-700'
+                            : 'font-semibold text-blue-700'
                           : 'text-emerald-600'
                       }
                       title="Total − Paid − Damage Adjustment"

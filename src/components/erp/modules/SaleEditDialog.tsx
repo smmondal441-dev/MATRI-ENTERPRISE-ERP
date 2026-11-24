@@ -647,6 +647,29 @@ export function SaleEditDialog({
                                 {rateErrors[line.uid]}
                               </div>
                             )}
+                            {/* ---- Cost/Pc hint (read-only) ----
+                                Shows the product's current purchase cost per
+                                base unit so the user can immediately spot why
+                                an item creates a loss. Turns red when the
+                                selling rate is below cost (loss-making line). */}
+                            {(() => {
+                              const costPc = getPurchaseRatePerPiece(line.product)
+                              const isLoss = line.rate < costPc
+                              return (
+                                <div
+                                  className={`mt-0.5 text-[9px] ${
+                                    isLoss
+                                      ? 'font-semibold text-red-600'
+                                      : 'text-muted-foreground'
+                                  }`}
+                                  title={`Purchase cost per ${line.product.base_unit} from Product Master`}
+                                >
+                                  Cost/{line.product.base_unit}: ₹
+                                  {costPc.toFixed(4)}
+                                  {isLoss && ' ⚠ loss'}
+                                </div>
+                              )
+                            })()}
                           </TableCell>
                           <TableCell className="text-right text-xs">
                             {formatINR(item.taxable_amount)}

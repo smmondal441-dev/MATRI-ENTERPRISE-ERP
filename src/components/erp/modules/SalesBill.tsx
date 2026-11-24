@@ -117,7 +117,7 @@ export function SalesBill() {
   // When true, the per-item gst_percent from the Product Master is used by
   // default; the user can override it with `customGstPercent` (applies to all
   // items uniformly). Leave `customGstPercent` empty to use per-product rates.
-  const [applyGst, setApplyGst] = useState(true)
+  const [applyGst, setApplyGst] = useState(false)
   const [useCustomGstPercent, setUseCustomGstPercent] = useState(false)
   const [customGstPercent, setCustomGstPercent] = useState<number>(5)
 
@@ -258,7 +258,7 @@ export function SalesBill() {
     setCustomerId('')
     setPaymentMode('Cash')
     setDate(todayISO())
-    setApplyGst(true)
+    setApplyGst(false)
     setUseCustomGstPercent(false)
     setCustomGstPercent(5)
     const next = await SaleService.nextInvoiceNo(settings?.invoice_prefix || 'INV')
@@ -416,8 +416,8 @@ export function SalesBill() {
             </CardHeader>
             <CardContent className="p-0">
               {cart.length === 0 ? (
-                <div className="p-6 text-center text-sm text-muted-foreground">
-                  <Receipt className="mx-auto mb-2 h-8 w-8 opacity-40" />
+                <div className="p-4 text-center text-sm text-muted-foreground">
+                  <Receipt className="mx-auto mb-1.5 h-7 w-7 opacity-40" />
                   Cart is empty. Add products above to start billing.
                 </div>
               ) : (
@@ -721,6 +721,41 @@ interface PrintableProps {
   onClose: () => void
 }
 
+// ---- Paper size options for the print preview ----
+// Half-A4 landscape (210×148mm) is the default — cutting an A4 sheet
+// horizontally in half produces this size, standard in Indian FMCG.
+type PaperSize = 'half-a4' | 'a5-portrait' | 'a4'
+
+// On-screen preview max-width per paper size (matches the printable area
+// after margins). In print mode, globals.css caps at 200mm.
+const PAPER_PREVIEW_WIDTH: Record<PaperSize, string> = {
+  'half-a4': '200mm',
+  'a5-portrait': '148mm',
+  'a4': '190mm',
+}
+
+// @page CSS rule injected dynamically so the browser's print dialog uses
+// the correct paper size. A dynamic <style> element is the only reliable
+// cross-browser way to switch @page at runtime (CSS attribute selectors
+// cannot nest @page).
+const PAPER_PAGE_CSS: Record<PaperSize, string> = {
+  'half-a4': '@media print { @page { margin: 5mm; size: A5 landscape; } }',
+  'a5-portrait': '@media print { @page { margin: 5mm; size: A5 portrait; } }',
+  'a4': '@media print { @page { margin: 8mm; size: A4 portrait; } }',
+}
+
+function getSavedPaperSize(): PaperSize {
+  try {
+    const saved = localStorage.getItem('matri.invoice.paperSize')
+    if (saved === 'half-a4' || saved === 'a5-portrait' || saved === 'a4') {
+      return saved
+    }
+  } catch {
+    // localStorage may be disabled — fall through to default
+  }
+  return 'half-a4'
+}
+
 // Hardcoded store branding — the printed memo always shows these exact values.
 const STORE_NAME = 'MATRI ENTERPRISE'
 const STORE_SUBTITLE = 'Distributor Of : Too Yumn / Trsna Water / Manpasand'
@@ -736,6 +771,35 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
   // store is intentionally unused — all branding is hardcoded above.
   void _store
 
+  // ---- Paper size state (persisted in localStorage) ----
+  const [paperSize, setPaperSize] = useState<PaperSize>(getSavedPaperSize)
+
+  // Inject a dynamic <style id="print-page-style"> element with the correct
+  // @page rule for the selected paper size. Updated whenever paperSize changes
+  // and removed on unmount so the attribute never leaks between modals.
+  useEffect(() => {
+    const styleId = 'print-page-style'
+    let el = document.getElementById(styleId) as HTMLStyleElement | null
+    if (!el) {
+      el = document.createElement('style')
+      el.id = styleId
+      document.head.appendChild(el)
+    }
+    el.textContent = PAPER_PAGE_CSS[paperSize]
+    // Persist the user's choice
+    try {
+      localStorage.setItem('matri.invoice.paperSize', paperSize)
+    } catch {
+      // localStorage may be disabled — silently ignore
+    }
+    return () => {
+      // Remove the dynamic style on unmount so it doesn't leak into other
+      // print contexts (e.g. DSR print).
+      const removed = document.getElementById(styleId)
+      if (removed) removed.remove()
+    }
+  }, [paperSize])
+
   const partyName = customer?.name ?? sale.customer_name
   const partyAddress = customer?.route_area || ''
   const partyGstin = customer?.gstin || ''
@@ -747,8 +811,19 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
   return (
     <div className="print-modal-root no-print-bg fixed inset-0 z-[100] flex items-start justify-center overflow-y-auto bg-black/50 p-4">
       <div className="my-4 w-full max-w-3xl">
-        {/* Action bar */}
-        <div className="no-print mb-2 flex items-center justify-end gap-2">
+        {/* Action bar — paper-size selector + Print / Close */}
+        <div className="no-print mb-2 flex flex-wrap items-center justify-end gap-2">
+          <span className="text-xs text-muted-foreground">Paper:</span>
+          <Select value={paperSize} onValueChange={(v) => setPaperSize(v as PaperSize)}>
+            <SelectTrigger className="h-8 w-[210px] text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="half-a4">Half-A4 Landscape (210×148mm)</SelectItem>
+              <SelectItem value="a5-portrait">A5 Portrait (148×210mm)</SelectItem>
+              <SelectItem value="a4">Full A4 (210×297mm)</SelectItem>
+            </SelectContent>
+          </Select>
           <Button variant="outline" onClick={() => window.print()}>
             <Printer className="mr-1 h-4 w-4" /> Print
           </Button>
@@ -761,7 +836,7 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
         <div
           id="printable-invoice"
           className="print-area memo-slip rounded-lg bg-white text-black"
-          style={{ maxWidth: '148mm', padding: '4mm 6mm' }}
+          style={{ maxWidth: PAPER_PREVIEW_WIDTH[paperSize], padding: '3mm 5mm' }}
         >
           {/* ---------- 1. HEADER (compact, centered) ---------- */}
           <div className="text-center leading-tight">
@@ -770,22 +845,22 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
               <span>TAX INVOICE</span>
               <span>Date : {formatDate(sale.date)}</span>
             </div>
-            {/* Main title */}
-            <div className="mt-0.5 text-2xl font-extrabold uppercase tracking-wide leading-none">
+            {/* Main title — tightened from text-2xl to text-xl for Half-A4 fit */}
+            <div className="mt-0.5 text-xl font-extrabold uppercase tracking-wide leading-none">
               {STORE_NAME}
             </div>
             {/* CRITICAL: Subtitle inside a thick black box */}
             <div className="mt-1">
-              <span className="border-2 border-black px-3 py-0.5 text-[10px] font-bold">
+              <span className="border-2 border-black px-3 py-0.5 text-[9px] font-bold">
                 {STORE_SUBTITLE}
               </span>
             </div>
             {/* Address */}
-            <div className="mt-1 text-[10px] font-medium leading-tight">
+            <div className="mt-1 text-[9px] font-medium leading-tight">
               {STORE_ADDRESS}
             </div>
             {/* GSTIN + Mobile on one line */}
-            <div className="mt-0.5 text-[10px] leading-tight">
+            <div className="mt-0.5 text-[9px] leading-tight">
               <span className="font-bold">GSTIN:</span>{' '}
               <span className="font-mono">{STORE_GSTIN}</span>
               <span className="mx-2">·</span>
@@ -841,9 +916,9 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
                   </td>
                 </tr>
               ))}
-              {/* Fill empty rows */}
-              {items.length < 8 &&
-                Array.from({ length: 8 - items.length }).map((_, i) => (
+              {/* Fill empty rows — reduced from 8 to 6 for Half-A4 single-page fit */}
+              {items.length < 6 &&
+                Array.from({ length: 6 - items.length }).map((_, i) => (
                   <tr key={`empty-${i}`} className="border border-black">
                     <td className="border border-black px-1 py-0.5">&nbsp;</td>
                     <td className="border border-black px-1 py-0.5">&nbsp;</td>
@@ -899,8 +974,9 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
             </table>
           </div>
 
-          {/* ---------- 5. FOOTER (Bank + Signature, compact grid) ---------- */}
-          <div className="mt-2 grid grid-cols-2 gap-2 border-t-2 border-black pt-1 text-[9px] leading-tight">
+          {/* ---------- 5. FOOTER (Bank + Signature, compact grid) ----------
+               Tightened mt-2 → mt-1 and signature mt-6 → mt-4 for Half-A4 fit. */}
+          <div className="mt-1 grid grid-cols-2 gap-2 border-t-2 border-black pt-1 text-[8px] leading-tight">
             {/* Left: Bank Details */}
             <div>
               <div className="font-bold uppercase">Bank Details:</div>
@@ -911,7 +987,7 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
             {/* Right: Signature */}
             <div className="text-right">
               <div className="font-bold">For, {STORE_NAME}</div>
-              <div className="mt-6 text-[9px] text-gray-700">
+              <div className="mt-4 text-[8px] text-gray-700">
                 Authorised Signatory
               </div>
             </div>

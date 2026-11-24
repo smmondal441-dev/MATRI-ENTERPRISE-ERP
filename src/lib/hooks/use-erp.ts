@@ -42,11 +42,13 @@ export function useSaleItems(saleId: number | undefined) {
   )
 }
 
-// Fetch ALL sale items — used by GST Reports for company-wise filtering.
+// Fetch ALL sale items — used by GST Reports and the new Product-Wise Sales
+// report. Filters out soft-deleted items (is_deleted !== true) so edited
+// invoices don't double-count their old (tombstoned) line items.
 export function useAllSaleItems() {
   return useLiveQuery(async () => {
     const { db } = await import('@/lib/db/dexie')
-    return db.sale_items.toArray()
+    return (await db.sale_items.toArray()).filter((si) => !si.is_deleted)
   }, [])
 }
 
