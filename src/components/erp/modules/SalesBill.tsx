@@ -48,7 +48,6 @@ import {
   Save,
   RotateCcw,
   X,
-  Percent,
 } from 'lucide-react'
 import type { Product, Sale, Customer } from '@/lib/db/dexie'
 
@@ -324,12 +323,12 @@ export function SalesBill() {
         description="Add products to cart, see live profit & GST, then save & print invoice."
       />
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3 items-stretch">
         {/* Left: form + items */}
-        <div className="space-y-4 lg:col-span-2">
+        <div className="flex flex-col gap-4 lg:col-span-2">
           <Card>
-            <CardContent className="p-4">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <CardContent className="p-3.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                 <Field label="Invoice No">
                   <Input value={invoiceNo} onChange={(e) => setInvoiceNo(e.target.value)} className="font-mono text-xs" />
                 </Field>
@@ -365,7 +364,7 @@ export function SalesBill() {
                 </Field>
               </div>
 
-              <div className="mt-3">
+              <div className="mt-2.5">
                 <Field label="Add Product to Cart">
                   <Combobox<Product>
                     items={products ?? []}
@@ -410,18 +409,18 @@ export function SalesBill() {
             </CardContent>
           </Card>
 
-          <Card>
-            <CardHeader>
+          <Card className="flex-1 flex flex-col">
+            <CardHeader className="pb-2">
               <CardTitle className="text-sm">Bill Items</CardTitle>
             </CardHeader>
-            <CardContent className="p-0">
+            <CardContent className="flex-1 p-0">
               {cart.length === 0 ? (
                 <div className="p-4 text-center text-sm text-muted-foreground">
                   <Receipt className="mx-auto mb-1.5 h-7 w-7 opacity-40" />
                   Cart is empty. Add products above to start billing.
                 </div>
               ) : (
-                <div className="scrollbar-thin overflow-x-auto">
+                <div className="scrollbar-thin overflow-auto" style={{ maxHeight: 'calc(100vh - 275px)' }}>
                   <Table>
                     <TableHeader>
                       <TableRow>
@@ -536,63 +535,49 @@ export function SalesBill() {
           </Card>
         </div>
 
-        {/* Right: summary */}
-        <div className="space-y-4">
+        {/* Right: compact billing controls + summary + actions */}
+        <div className="space-y-3">
+          {/* ---- Merged Billing Controls card (Payment Mode + GST) ---- */}
           <Card>
-            <CardHeader>
-              <CardTitle className="text-sm">Payment Mode</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <Select value={paymentMode} onValueChange={(v: 'Cash' | 'Credit') => setPaymentMode(v)}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="Cash">Cash</SelectItem>
-                  <SelectItem value="Credit">Credit (Due)</SelectItem>
-                </SelectContent>
-              </Select>
-            </CardContent>
-          </Card>
-
-          {/* v6 — Manual GST Control */}
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-sm flex items-center gap-2">
-                <Percent className="h-4 w-4" /> GST Control
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-muted/30 p-3">
+            <CardContent className="p-3 space-y-2.5">
+              {/* Row 1: Payment Mode (left) + Apply GST (right) */}
+              <div className="grid grid-cols-2 gap-2.5 items-center">
+                {/* Payment Mode */}
                 <div>
-                  <div className="text-sm font-semibold text-foreground">Apply GST</div>
-                  <div className="text-[11px] text-muted-foreground">
-                    {applyGst
-                      ? 'GST enabled — CGST + SGST calculated per item.'
-                      : 'GST disabled — Grand Total = Subtotal, CGST/SGST = ₹0.'}
-                  </div>
+                  <div className="mb-1 text-xs font-medium text-muted-foreground">Payment Mode</div>
+                  <Select value={paymentMode} onValueChange={(v: 'Cash' | 'Credit') => setPaymentMode(v)}>
+                    <SelectTrigger className="h-8 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="Cash">Cash</SelectItem>
+                      <SelectItem value="Credit">Credit (Due)</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
-                <Switch checked={applyGst} onCheckedChange={setApplyGst} />
+                {/* Apply GST */}
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-medium text-muted-foreground">Apply GST</div>
+                    <div className="text-[10px] text-muted-foreground">
+                      {applyGst ? 'CGST + SGST on' : 'GST off'}
+                    </div>
+                  </div>
+                  <Switch checked={applyGst} onCheckedChange={setApplyGst} />
+                </div>
               </div>
 
+              {/* Row 2: Custom GST % override (only when GST is on) */}
               {applyGst && (
-                <div className="rounded-md border border-border bg-muted/30 p-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <div className="text-sm font-semibold text-foreground">
-                        Custom GST % (all items)
-                      </div>
-                      <div className="text-[11px] text-muted-foreground">
-                        Override per-product GST with one rate for the whole bill.
-                      </div>
-                    </div>
-                    <Switch
-                      checked={useCustomGstPercent}
-                      onCheckedChange={setUseCustomGstPercent}
-                    />
-                  </div>
-                  {useCustomGstPercent && (
-                    <div className="mt-2 flex items-center gap-2">
+                <div className="flex items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5 text-xs">
+                  <Switch
+                    checked={useCustomGstPercent}
+                    onCheckedChange={setUseCustomGstPercent}
+                    className="scale-90"
+                  />
+                  <span className="font-medium">Custom GST %</span>
+                  {useCustomGstPercent ? (
+                    <>
                       <Input
                         type="number"
                         min={0}
@@ -600,80 +585,75 @@ export function SalesBill() {
                         step="0.5"
                         value={customGstPercent}
                         onChange={(e) => setCustomGstPercent(Number(e.target.value))}
-                        className="h-8 w-24 text-right text-xs"
+                        className="h-7 w-16 text-right text-xs"
                       />
-                      <span className="text-xs text-muted-foreground">% GST</span>
-                      <span className="ml-auto text-[11px] text-muted-foreground">
-                        Splits as CGST {formatNumber(customGstPercent / 2, 2)}% + SGST{' '}
-                        {formatNumber(customGstPercent / 2, 2)}%
+                      <span className="text-[10px] text-muted-foreground">
+                        CGST {formatNumber(customGstPercent / 2, 2)}% + SGST {formatNumber(customGstPercent / 2, 2)}%
                       </span>
-                    </div>
-                  )}
-                  {!useCustomGstPercent && (
-                    <div className="mt-2 text-[11px] text-muted-foreground">
-                      Using per-product GST rates from the Product Master.
-                    </div>
+                    </>
+                  ) : (
+                    <span className="text-[10px] text-muted-foreground">Per-product rates</span>
                   )}
                 </div>
               )}
             </CardContent>
           </Card>
 
+          {/* ---- Bill Summary (compact) ---- */}
           <Card>
-            <CardHeader>
+            <CardHeader className="pb-2">
               <CardTitle className="text-sm">Bill Summary</CardTitle>
             </CardHeader>
-            <CardContent className="space-y-2 text-sm">
+            <CardContent className="space-y-1.5 p-3.5 text-xs">
               <Row label="Subtotal (Taxable)" value={formatINR(totals.subtotal)} />
-              <Row
-                label="CGST"
-                value={applyGst ? formatINR(totals.cgst) : '₹0.00 (GST off)'}
-              />
-              <Row
-                label="SGST"
-                value={applyGst ? formatINR(totals.sgst) : '₹0.00 (GST off)'}
-              />
-              <div className="border-t border-border pt-2" />
+              <Row label="CGST" value={applyGst ? formatINR(totals.cgst) : '₹0.00 (off)'} />
+              <Row label="SGST" value={applyGst ? formatINR(totals.sgst) : '₹0.00 (off)'} />
+              <div className="border-t border-border pt-1.5" />
               <Row label="Grand Total" value={formatINR(totals.total)} bold />
-              <div className="rounded-md bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+              <div className="truncate rounded bg-muted/50 px-2 py-1 text-[11px] text-muted-foreground">
                 <span className="font-semibold text-foreground">In Words:</span>{' '}
                 {amountToWords(totals.total)}
               </div>
-              <div className="border-t border-border pt-2" />
-              <Row
-                label="Total Profit"
-                value={
-                  <span className={totals.profit >= 0 ? 'text-emerald-600' : 'text-red-600'}>
+
+              {/* 2×2 compact stat grid */}
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1 rounded-md bg-muted/40 p-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Total Profit</span>
+                  <span className={totals.profit >= 0 ? 'font-semibold text-emerald-600' : 'font-semibold text-red-600'}>
                     {formatINR(totals.profit)}
                   </span>
-                }
-              />
-              <Row
-                label="Avg Profit / Pcs"
-                value={
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Margin</span>
+                  <span className="font-medium">{formatNumber(totals.margin, 1)}%</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Avg Profit/Pc</span>
                   <span className={totals.qty > 0 ? 'text-emerald-700' : 'text-muted-foreground'}>
                     {formatINR(totals.qty > 0 ? totals.profit / totals.qty : 0)}
                   </span>
-                }
-              />
-              <Row label="Overall Margin" value={`${formatNumber(totals.margin, 2)}%`} />
-              <Row label="Items" value={String(cart.length)} />
-              <Row label="Total Pcs" value={String(totals.qty)} />
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Items / Pcs</span>
+                  <span className="font-medium">{cart.length} / {formatNumber(totals.qty, 0)}</span>
+                </div>
+              </div>
             </CardContent>
           </Card>
 
-          <div className="flex flex-col gap-2">
-            <Button onClick={saveAndPrint} size="lg" className="w-full">
-              <Save className="mr-2 h-4 w-4" /> Save &amp; Print Invoice
+          {/* ---- Horizontal action row: Save & Print + Reset ---- */}
+          <div className="flex gap-2">
+            <Button onClick={saveAndPrint} className="flex-1 h-9">
+              <Save className="mr-1.5 h-4 w-4" /> Save &amp; Print
             </Button>
-            <Button variant="outline" onClick={resetForm}>
-              <RotateCcw className="mr-1 h-4 w-4" /> Reset Form
+            <Button variant="outline" onClick={resetForm} className="h-9 px-3">
+              <RotateCcw className="mr-1 h-3.5 w-3.5" /> Reset
             </Button>
           </div>
 
           {lastSavedSale && (
-            <Button variant="secondary" className="w-full" onClick={() => setPrintOpen(true)}>
-              <Printer className="mr-1 h-4 w-4" /> Reprint {lastSavedSale.sale.invoice_no}
+            <Button variant="secondary" className="h-8 w-full text-xs" onClick={() => setPrintOpen(true)}>
+              <Printer className="mr-1 h-3.5 w-3.5" /> Reprint {lastSavedSale.sale.invoice_no}
             </Button>
           )}
         </div>
@@ -767,7 +747,7 @@ const BANK_AC_NAME = 'MATRI ENTERPRISE'
 const BANK_AC_NO = '20100077079708'
 const BANK_IFSC = 'BDBL0001028'
 
-function PrintableInvoice({ sale, items, store: _store, customer, onClose }: PrintableProps) {
+export function PrintableInvoice({ sale, items, store: _store, customer, onClose }: PrintableProps) {
   // store is intentionally unused — all branding is hardcoded above.
   void _store
 
@@ -808,6 +788,25 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
   const gstPercentForDisplay = items[0]?.gst_percent ?? 0
   const gstHalfPct = gstPercentForDisplay / 2
 
+  // ---- Print handler: temporarily set document.title so "Save as PDF"
+  // auto-names the file after this invoice, then restore after print. ----
+  const handlePrint = () => {
+    const originalTitle = document.title
+    document.title = `${sale.invoice_no}_${partyName}`
+    // Restore after print dialog closes (afterprint fires in most browsers).
+    const restore = () => {
+      document.title = originalTitle
+      window.removeEventListener('afterprint', restore)
+    }
+    window.addEventListener('afterprint', restore)
+    // Fallback: restore after 5s in case afterprint doesn't fire.
+    setTimeout(() => {
+      document.title = originalTitle
+      window.removeEventListener('afterprint', restore)
+    }, 5000)
+    window.print()
+  }
+
   return (
     <div className="print-modal-root no-print-bg fixed inset-0 z-[100] flex items-start justify-center overflow-y-auto bg-black/50 p-4">
       <div className="my-4 w-full max-w-3xl">
@@ -824,7 +823,7 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
               <SelectItem value="a4">Full A4 (210×297mm)</SelectItem>
             </SelectContent>
           </Select>
-          <Button variant="outline" onClick={() => window.print()}>
+          <Button variant="outline" onClick={handlePrint}>
             <Printer className="mr-1 h-4 w-4" /> Print
           </Button>
           <Button variant="ghost" onClick={onClose}>
@@ -836,12 +835,13 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
         <div
           id="printable-invoice"
           className="print-area memo-slip rounded-lg bg-white text-black"
+          data-paper-size={paperSize}
           style={{ maxWidth: PAPER_PREVIEW_WIDTH[paperSize], padding: '3mm 5mm' }}
         >
           {/* ---------- 1. HEADER (compact, centered) ---------- */}
           <div className="text-center leading-tight">
-            {/* Top row: TAX INVOICE (left) + Date (right) */}
-            <div className="flex items-start justify-between text-[10px] font-bold uppercase">
+            {/* Top row: TAX INVOICE (left) + Date (right) — memo-row keeps it side-by-side in print */}
+            <div className="memo-row flex items-start justify-between text-[10px] font-bold uppercase">
               <span>TAX INVOICE</span>
               <span>Date : {formatDate(sale.date)}</span>
             </div>
@@ -859,17 +859,19 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
             <div className="mt-1 text-[9px] font-medium leading-tight">
               {STORE_ADDRESS}
             </div>
-            {/* GSTIN + Mobile on one line */}
-            <div className="mt-0.5 text-[9px] leading-tight">
-              <span className="font-bold">GSTIN:</span>{' '}
-              <span className="font-mono">{STORE_GSTIN}</span>
+            {/* GSTIN + Mobile on one line — memo-row keeps it side-by-side in print */}
+            <div className="memo-row mt-0.5 flex items-center justify-center text-[9px] leading-tight">
+              <span><span className="font-bold">GSTIN:</span>{' '}
+                <span className="font-mono">{STORE_GSTIN}</span>
+              </span>
               <span className="mx-2">·</span>
-              <span className="font-bold">Mobile:</span> {STORE_MOBILE}
+              <span><span className="font-bold">Mobile:</span> {STORE_MOBILE}</span>
             </div>
           </div>
 
-          {/* ---------- 2. CUSTOMER & INVOICE DETAILS (bordered grid) ---------- */}
-          <div className="mt-1.5 grid grid-cols-2 text-[10px] border-2 border-black">
+          {/* ---------- 2. CUSTOMER & INVOICE DETAILS (bordered grid) ----------
+               memo-grid-2 keeps the 2-column layout side-by-side in print. */}
+          <div className="memo-grid-2 mt-1.5 grid grid-cols-2 text-[10px] border-2 border-black">
             {/* Left: Party details */}
             <div className="border-r-2 border-black p-1 leading-tight">
               <div><span className="font-bold">Party Name :</span> {partyName}</div>
@@ -916,9 +918,9 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
                   </td>
                 </tr>
               ))}
-              {/* Fill empty rows — reduced from 8 to 6 for Half-A4 single-page fit */}
-              {items.length < 6 &&
-                Array.from({ length: 6 - items.length }).map((_, i) => (
+              {/* Fill empty rows — 5 rows for Half-A4 single-page fit */}
+              {items.length < 5 &&
+                Array.from({ length: 5 - items.length }).map((_, i) => (
                   <tr key={`empty-${i}`} className="border border-black">
                     <td className="border border-black px-1 py-0.5">&nbsp;</td>
                     <td className="border border-black px-1 py-0.5">&nbsp;</td>
@@ -930,9 +932,9 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
             </tbody>
           </table>
 
-          {/* ---------- 4. CALCULATION + RUPEES IN WORDS ---------- */}
-          {/* Left: Rupees in words (bottom-aligned) */}
-          <div className="mt-1 flex items-end justify-between text-[10px]">
+          {/* ---------- 4. CALCULATION + RUPEES IN WORDS ----------
+               memo-row keeps the words + totals box side-by-side in print. */}
+          <div className="memo-row mt-1 flex items-end justify-between text-[10px]">
             <div className="flex-1 pr-2 leading-tight">
               <span className="font-bold">Rupees in words:</span>{' '}
               <span className="italic">{amountToWords(sale.total_amount)}</span>
@@ -975,8 +977,9 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
           </div>
 
           {/* ---------- 5. FOOTER (Bank + Signature, compact grid) ----------
-               Tightened mt-2 → mt-1 and signature mt-6 → mt-4 for Half-A4 fit. */}
-          <div className="mt-1 grid grid-cols-2 gap-2 border-t-2 border-black pt-1 text-[8px] leading-tight">
+               memo-grid-2 keeps the 2-column layout side-by-side in print.
+               Tightened for Half-A4 single-page fit. */}
+          <div className="memo-grid-2 mt-1 grid grid-cols-2 gap-2 border-t-2 border-black pt-1 text-[8px] leading-tight">
             {/* Left: Bank Details */}
             <div>
               <div className="font-bold uppercase">Bank Details:</div>
@@ -987,7 +990,7 @@ function PrintableInvoice({ sale, items, store: _store, customer, onClose }: Pri
             {/* Right: Signature */}
             <div className="text-right">
               <div className="font-bold">For, {STORE_NAME}</div>
-              <div className="mt-4 text-[8px] text-gray-700">
+              <div className="mt-3 text-[8px] text-gray-700">
                 Authorised Signatory
               </div>
             </div>

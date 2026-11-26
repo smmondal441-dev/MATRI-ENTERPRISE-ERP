@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useMemo } from 'react'
-import { useSales, useCustomers, useAllSaleItems, useProducts } from '@/lib/hooks/use-erp'
+import { useSales, useCustomers, useAllSaleItems, useProducts, useSettings } from '@/lib/hooks/use-erp'
 import { SaleService } from '@/lib/services/repository'
 import {
   formatINR,
@@ -51,6 +51,7 @@ import {
 import { useToast } from '@/hooks/use-toast'
 import { PrintableDSR } from '@/components/erp/PrintableDSR'
 import { SaleEditDialog } from '@/components/erp/modules/SaleEditDialog'
+import { PrintableInvoice } from '@/components/erp/modules/SalesBill'
 import {
   BookOpen,
   Search,
@@ -101,6 +102,7 @@ export function SalesLedger() {
   const customers = useCustomers()
   const allSaleItems = useAllSaleItems() // non-deleted only
   const products = useProducts() // non-deleted only
+  const settings = useSettings()
   const { toast } = useToast()
   const [search, setSearch] = useState('')
   const [mode, setMode] = useState<'All' | 'Cash' | 'Credit'>('All')
@@ -111,6 +113,8 @@ export function SalesLedger() {
   // Company / Brand filter
   const [companyFilter, setCompanyFilter] = useState<string>('all')
   const [viewSale, setViewSale] = useState<{ sale: Sale; items: SaleItem[] } | null>(null)
+  // ---- Print/PDF modal state: loads a single sale + items for printing ----
+  const [printSale, setPrintSale] = useState<{ sale: Sale; items: SaleItem[] } | null>(null)
 
   // ---- Cleanup buttons state ----
   const [cleaning, setCleaning] = useState(false)
@@ -276,6 +280,20 @@ export function SalesLedger() {
   const view = async (s: Sale) => {
     const detail = await SaleService.get(s.id!)
     if (detail) setViewSale(detail)
+  }
+
+  // ---- Print/PDF: load the sale + items, open the PrintableInvoice modal ----
+  const printInvoice = async (s: Sale) => {
+    const detail = await SaleService.get(s.id!)
+    if (detail) {
+      setPrintSale(detail)
+    } else {
+      toast({
+        title: 'Cannot load invoice',
+        description: `Invoice ${s.invoice_no} could not be loaded for printing.`,
+        variant: 'destructive',
+      })
+    }
   }
 
   // Upgrade 2 — open the Edit dialog for a sale
@@ -644,6 +662,19 @@ export function SalesLedger() {
                           >
                             <Eye className="h-3.5 w-3.5" />
                           </Button>
+                          {/* Print / PDF — opens the single-invoice print modal */}
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              printInvoice(s)
+                            }}
+                            title="Print / Save as PDF"
+                          >
+                            <Printer className="h-3.5 w-3.5" />
+                          </Button>
                           {/* Upgrade 2 — Edit action: opens SaleEditDialog */}
                           <Button
                             variant="ghost"
@@ -754,6 +785,22 @@ export function SalesLedger() {
         onOpenChange={setEditOpen}
         onSaved={onEditSaved}
       />
+
+      {/* ---- Single-invoice Print / PDF modal ----
+           Opens when the user clicks the Print icon on a row. Loads the
+           sale + items via SaleService.get() and reuses the same
+           PrintableInvoice component as SalesBill (POS). */}
+      {printSale && (
+        <PrintableInvoice
+          sale={printSale.sale}
+          items={printSale.items}
+          store={settings}
+          customer={(customers ?? []).find(
+            (c) => String(c.id) === String(printSale.sale.customer_id)
+          )}
+          onClose={() => setPrintSale(null)}
+        />
+      )}
     </div>
   )
 }

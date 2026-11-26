@@ -254,8 +254,12 @@ table thead th {
 
   /* ---- Step 3: Force-print the invoice area ---- */
   /* The printable invoice container + all its descendants are forced visible.
-     `display: block` is the safe default that works for all element types
-     (div, table, tr, td, span, etc.). */
+   * NOTE: we do NOT blanket-force `display: block` on descendants — that
+   * collapses flex rows and grids into stacked blocks in print. Instead we
+   * only force `visibility: visible` and let each element keep its native
+   * display (flex/grid/table/block). Table elements get explicit overrides
+   * below. Flex rows (.memo-row) and grids (.memo-grid-2) get their own
+   * restore rules so they stay side-by-side in print. */
   .print-area,
   #printable-invoice,
   #printable-dsr,
@@ -263,11 +267,10 @@ table thead th {
   #printable-invoice *,
   #printable-dsr * {
     visibility: visible !important;
-    display: block !important;
   }
 
-  /* But table-related elements need their native display values to render
-     correctly as a table — override the `display: block` above. */
+  /* Table-related elements need their native display values to render
+   * correctly as a table. */
   .print-area table,
   #printable-invoice table,
   #printable-dsr table {
@@ -297,6 +300,27 @@ table thead th {
   #printable-dsr th,
   #printable-dsr td {
     display: table-cell !important;
+  }
+
+  /* ---- Restore flex rows + grids so they stay side-by-side in print ---- */
+  /* Without this, flex rows (TAX INVOICE | DATE, GSTIN | Mobile, Rupees |
+   * Totals) and grids (Party/Invoice box, Bank/Signature footer) collapse
+   * to stacked blocks and overflow the page. */
+  .print-area .memo-row,
+  #printable-invoice .memo-row,
+  #printable-dsr .memo-row {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: flex-start !important;
+    justify-content: space-between !important;
+    width: 100% !important;
+  }
+  .print-area .memo-grid-2,
+  #printable-invoice .memo-grid-2,
+  #printable-dsr .memo-grid-2 {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr !important;
+    width: 100% !important;
   }
 
   /* The printable area itself — compact Half-A4 / A5 / A4 memo styling.
@@ -379,19 +403,50 @@ table thead th {
   }
 
   /* --------------------------------------------------------------------------
-   * Page sizing — default is Half-A4 landscape (210mm × 148mm), the Indian
-   * FMCG standard when cutting an A4 sheet horizontally in half.
+   * Page sizing — valid top-level named @page rules + `page:` property on
+   * .print-area via data-paper-size attribute.
    *
-   * The PrintableInvoice / PrintableDSR components inject a dynamic
-   * <style id="print-page-style"> element on mount with the correct @page
-   * rule for the user's selected paper size (half-a4 / a5-portrait / a4),
-   * and remove it on unmount. The default here is the fallback when no
-   * dynamic style has been injected yet.
+   * The PrintableInvoice component sets data-paper-size on the #printable-
+   * invoice element. The `page:` property links it to the matching named
+   * @page rule so the browser's print dialog uses the correct paper size.
+   * The dynamic <style id="print-page-style"> injection (in the component)
+   * stays as a fallback for browsers that don't honor `page:` on elements.
    * ------------------------------------------------------------------------ */
-  @page {
-    margin: 5mm;
-    size: A5 landscape;
+  .print-area[data-paper-size="half-a4"],
+  #printable-invoice[data-paper-size="half-a4"],
+  #printable-dsr[data-paper-size="half-a4"] {
+    page: half-a4;
   }
+  .print-area[data-paper-size="a5-portrait"],
+  #printable-invoice[data-paper-size="a5-portrait"],
+  #printable-dsr[data-paper-size="a5-portrait"] {
+    page: a5-portrait;
+  }
+  .print-area[data-paper-size="a4"],
+  #printable-invoice[data-paper-size="a4"],
+  #printable-dsr[data-paper-size="a4"] {
+    page: a4;
+  }
+}
+
+/* ---- Named @page rules (top-level, outside @media print) ----
+ * These MUST be top-level (not nested in a selector) per CSS spec.
+ * Default fallback (no data-paper-size) = Half-A4 landscape. */
+@page {
+  margin: 4mm;
+  size: A5 landscape;
+}
+@page half-a4 {
+  margin: 4mm;
+  size: A5 landscape;
+}
+@page a5-portrait {
+  margin: 4mm;
+  size: A5 portrait;
+}
+@page a4 {
+  margin: 6mm;
+  size: A4 portrait;
 }
 
 /* ----------------------------------------------------------------------------
