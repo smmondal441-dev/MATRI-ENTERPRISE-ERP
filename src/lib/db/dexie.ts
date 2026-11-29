@@ -78,6 +78,9 @@ export interface Customer {
   // Customer type: 'Shop' (default) or 'Household'. Used by the Dashboard
   // Household Summary toggle to filter sales by customer type.
   customer_type?: 'Shop' | 'Household'
+  // Route / Area for delivery van load sheets and collection sheets.
+  // Optional so existing rows without a route are backward compatible.
+  route?: string
   created_at: string
 
   // v5 — Hybrid sync

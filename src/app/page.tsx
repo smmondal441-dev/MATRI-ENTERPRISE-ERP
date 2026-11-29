@@ -38,6 +38,7 @@ import { Inventory } from '@/components/erp/modules/Inventory'
 import { GstReports } from '@/components/erp/modules/GstReports'
 import { MonthlyBillSummary } from '@/components/erp/modules/MonthlyBillSummary'
 import { ProductWiseSales } from '@/components/erp/modules/ProductWiseSales'
+import { RouteSheet } from '@/components/erp/modules/RouteSheet'
 import { Settings as SettingsModule } from '@/components/erp/modules/Settings'
 import { Damages } from '@/components/erp/modules/Damages'
 import { StockReturns } from '@/components/erp/modules/StockReturns'
@@ -58,6 +59,7 @@ export type ModuleKey =
   | 'gst-reports'
   | 'monthly-bills'
   | 'product-sales'
+  | 'route-sheet'
   | 'recycle-bin'
   | 'settings'
 
@@ -82,6 +84,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'gst-reports', label: 'GST & Tax Reports', icon: FileText, group: 'Reports' },
   { key: 'monthly-bills', label: 'Monthly Bill Summary', icon: CalendarRange, group: 'Reports' },
   { key: 'product-sales', label: 'Product-Wise Sales', icon: PackageSearch, group: 'Reports' },
+  { key: 'route-sheet', label: 'Route Load & Collection', icon: Truck, group: 'Reports' },
   { key: 'recycle-bin', label: 'Recycle Bin', icon: Recycle, group: 'System' },
   { key: 'settings', label: 'Settings & Backup', icon: Settings, group: 'System' },
 ]
@@ -252,6 +255,8 @@ export default function Home() {
         return <MonthlyBillSummary />
       case 'product-sales':
         return <ProductWiseSales />
+      case 'route-sheet':
+        return <RouteSheet />
       case 'recycle-bin':
         return <RecycleBin />
       case 'settings':

@@ -80,6 +80,7 @@ model Customer {
   billNumber      String?  @map("bill_number")
   isDeleted       Boolean  @default(false) @map("is_deleted")
   customerType    String?  @map("customer_type")
+  route           String?
   createdAt       DateTime @map("created_at")
   syncedAt        DateTime? @map("synced_at")
   @@map("customers")

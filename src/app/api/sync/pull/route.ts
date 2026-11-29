@@ -501,6 +501,7 @@ export async function GET() {
     bill_number: safeStrNull(pick(c, 'billNumber', 'bill_number', null)) ?? undefined,
     is_deleted: Boolean(pick(c, 'isDeleted', 'is_deleted', false)),
     customer_type: safeStrNull(pick(c, 'customerType', 'customer_type', null)) ?? undefined,
+    route: safeStrNull(pick(c, 'route', 'route', null)) ?? undefined,
     created_at: safeISO(pick(c, 'createdAt', 'created_at', null)),
     isSynced: true,
     synced_at: safeISONullable(pick(c, 'syncedAt', 'synced_at', null)),

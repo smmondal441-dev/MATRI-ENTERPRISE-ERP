@@ -189,7 +189,7 @@ const ENTITY_KEY_RENAMES: Record<string, Record<string, string>> = {
 // and accept null regardless of this list.
 const ENTITY_NULLABLE_STRINGS: Record<string, Set<string>> = {
   products:            new Set(['category', 'packSize']),
-  customers:           new Set(['gstin', 'billNumber', 'customerType']),
+  customers:           new Set(['gstin', 'billNumber', 'customerType', 'route']),
   purchases:           new Set(['supplierGstin']),
   sales:               new Set(),
   sale_items:          new Set(),

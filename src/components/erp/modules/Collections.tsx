@@ -59,7 +59,9 @@ import {
   Wand2,
   FileText,
   Pencil,
+  BookOpen,
 } from 'lucide-react'
+import { PartyKhataModal } from './PartyKhata'
 
 export function Collections() {
   const collections = useCollections()
@@ -72,6 +74,7 @@ export function Collections() {
   // Independent from the customer-wise dues search above.
   const [collectionsSearch, setCollectionsSearch] = useState('')
   const [openCustId, setOpenCustId] = useState<number | null>(null)
+  const [khataCustomerId, setKhataCustomerId] = useState<number | null>(null)
 
   // ---- Edit Collection modal state ----
   // editCollection holds the Collection row being edited (or null when the
@@ -186,11 +189,12 @@ export function Collections() {
       (acc, d) => {
         acc.totalOpening += d.opening_balance
         acc.totalSales += d.credit_sales
+        acc.totalReturns += d.sales_returns
         acc.totalCollections += d.collections
         acc.totalClosing += Math.max(0, d.closing_dues)
         return acc
       },
-      { totalOpening: 0, totalSales: 0, totalCollections: 0, totalClosing: 0 }
+      { totalOpening: 0, totalSales: 0, totalReturns: 0, totalCollections: 0, totalClosing: 0 }
     )
   }, [dues])
 
@@ -360,9 +364,10 @@ export function Collections() {
       />
 
       {/* Stats */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         <StatCard label="Opening Dues" value={formatINR(totals.totalOpening)} variant="default" />
         <StatCard label="Credit Sales" value={formatINR(totals.totalSales)} variant="info" />
+        <StatCard label="Returns/Claims" value={formatINR(totals.totalReturns)} variant="default" />
         <StatCard label="Collected" value={formatINR(totals.totalCollections)} variant="success" />
         <StatCard label="Closing Dues" value={formatINR(totals.totalClosing)} variant="danger" />
       </div>
@@ -502,6 +507,7 @@ export function Collections() {
                       <TableHead>Customer</TableHead>
                       <TableHead className="text-right">Opening</TableHead>
                       <TableHead className="text-right">Credit Sales</TableHead>
+                      <TableHead className="text-right">Returns/Claims</TableHead>
                       <TableHead className="text-right">Collected</TableHead>
                       <TableHead className="text-right">Closing</TableHead>
                       <TableHead className="text-right">History</TableHead>
@@ -518,6 +524,15 @@ export function Collections() {
                         </TableCell>
                         <TableCell className="text-right text-xs">{formatINR(d.opening_balance)}</TableCell>
                         <TableCell className="text-right text-xs">{formatINR(d.credit_sales)}</TableCell>
+                        <TableCell className="text-right text-xs">
+                          {d.sales_returns > 0 ? (
+                            <span className="font-semibold text-purple-600">
+                              −{formatINR(d.sales_returns)}
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                        </TableCell>
                         <TableCell className="text-right text-xs text-emerald-600">{formatINR(d.collections)}</TableCell>
                         <TableCell className="text-right text-xs">
                           {d.closing_dues > 0 ? (
@@ -531,14 +546,25 @@ export function Collections() {
                           )}
                         </TableCell>
                         <TableCell className="text-right">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 text-xs"
-                            onClick={() => setOpenCustId(d.customer.id!)}
-                          >
-                            View
-                          </Button>
+                          <div className="flex justify-end gap-1">
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7"
+                              onClick={() => setKhataCustomerId(d.customer.id!)}
+                              title="Party Khata"
+                            >
+                              <BookOpen className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 text-xs"
+                              onClick={() => setOpenCustId(d.customer.id!)}
+                            >
+                              View
+                            </Button>
+                          </div>
                         </TableCell>
                       </TableRow>
                     ))}
@@ -677,6 +703,14 @@ export function Collections() {
             (d) => String(d.customer.id) === String(openCustId)
           )}
           onClose={() => setOpenCustId(null)}
+        />
+      )}
+
+      {/* ---- Party Khata modal ---- */}
+      {khataCustomerId && (
+        <PartyKhataModal
+          customerId={khataCustomerId}
+          onClose={() => setKhataCustomerId(null)}
         />
       )}
 
