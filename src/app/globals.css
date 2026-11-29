@@ -461,3 +461,25 @@ table thead th {
   max-width: 100% !important;
   width: 100%;
 }
+
+/* ----------------------------------------------------------------------------
+ * Sticky Actions column for data tables — keeps Edit/Delete icons visible
+ * on narrow screens without horizontal scroll. Apply `.sticky-actions` on
+ * the rightmost <th> and <td> elements.
+ * ---------------------------------------------------------------------------- */
+.sticky-actions {
+  position: sticky;
+  right: 0;
+  z-index: 10;
+  background-color: #ffffff;
+  box-shadow: -4px 0 8px -4px rgba(0, 0, 0, 0.08);
+}
+.dark .sticky-actions {
+  background-color: hsl(222.2 47.4% 11.2%);
+}
+tr:hover .sticky-actions {
+  background-color: #f8fafc;
+}
+.dark tr:hover .sticky-actions {
+  background-color: hsl(222.2 47.4% 14%);
+}

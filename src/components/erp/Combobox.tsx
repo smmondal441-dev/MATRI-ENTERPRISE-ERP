@@ -138,6 +138,8 @@ export function Combobox<T>({
       </PopoverTrigger>
       <PopoverContent
         align="start"
+        side="bottom"
+        sideOffset={4}
         style={
           triggerWidth ? { width: Math.max(triggerWidth, 280) } : undefined
         }
@@ -149,7 +151,7 @@ export function Combobox<T>({
             value={query}
             onValueChange={setQuery}
           />
-          <CommandList>
+          <CommandList className="max-h-60 overflow-y-auto">
             <CommandEmpty>{emptyText}</CommandEmpty>
             <CommandGroup>
               {filtered.map((it) => {

@@ -1969,16 +1969,14 @@ export interface BillDue {
   invoice_no: string // live from sale.invoice_no (or allocation snapshot if sale deleted)
   total_amount: number
   paid_amount: number // sum of allocations across all collections
-  // Task 2 — Damage-aware bill-wise collection.
-  // Sum of damage.expense_value across all Damage rows where sale_id matches
-  // this sale (store-return damages attributed to this bill). Subtracted from
-  // remaining_due to produce net_payable.
+  // Sum of damage.expense_value for store-damages linked to this bill.
   damage_amount: number
-  // Net Payable = total_amount - paid_amount - damage_amount.
-  // This is what the user should allocate against in the Collection screen.
+  // Sum of sales_returns.total_amount for returns linked to this bill via original_sale_id.
+  return_amount: number
+  // Net Payable = total_amount - paid_amount - damage_amount - return_amount.
+  // Floored at 0 so a bill can't go negative.
   net_payable: number
-  // remaining_due = total_amount - paid_amount (does NOT subtract damage).
-  // Kept for backward compat — the Collection UI now uses net_payable.
+  // remaining_due = total_amount - paid_amount (does NOT subtract damage/returns).
   remaining_due: number
 }
 
@@ -2012,6 +2010,9 @@ export const BillDuesService = {
     // amounts attributed to each bill via sale_id (or against_invoice_no
     // as a fallback when sale_id is null but the invoice_no is set).
     const damages = await db.damages.toArray()
+    // Load sales_returns so we can subtract return/damage claim totals
+    // from each invoice's net payable.
+    const salesReturns = await db.sales_returns.toArray()
     // Load the customer record so we can build the synthetic "Opening
     // Balance" pseudo-bill row at the top of the bill-due list.
     const customer = await db.customers.get(customerId)
@@ -2091,26 +2092,38 @@ export const BillDuesService = {
       }
     }
 
+    // ---- Build sale-id → return-amount map (from sales_returns) ----
+    // Sales returns linked via original_sale_id. We sum total_amount across
+    // all returns for the same sale. Both 'fresh' and 'damage' return types
+    // deduct from the invoice's net payable.
+    const returnBySaleId = new Map<string, number>()
+    for (const ret of salesReturns) {
+      if (ret.original_sale_id != null) {
+        const sid = String(ret.original_sale_id)
+        returnBySaleId.set(sid, (returnBySaleId.get(sid) ?? 0) + (ret.total_amount ?? 0))
+      }
+    }
+
     // ---- Build the BillDue rows ----
     const rows: BillDue[] = creditSales.map((sale) => {
       const sid = String(sale.id)
       const paid = paidMap.get(sid) ?? 0
       // Damage lookup: prefer sale_id match; fall back to invoice_no match.
-      // If both match (same sale via both keys), take the max so we don't
-      // double-count a damage that was keyed under both.
       const dmgById = damageBySaleId.get(sid) ?? 0
       const dmgByInv = damageByInvoiceNo.get(sale.invoice_no) ?? 0
       const damage = Math.max(dmgById, dmgByInv)
+      // Return/damage claim lookup via original_sale_id
+      const returnAmount = returnBySaleId.get(sid) ?? 0
       const remaining = sale.total_amount - paid
-      // Net Payable = total - paid - damage (Tally-style "Against Reference"
-      // adjustment). Floor at 0 so a bill can't go negative.
-      const netPayable = Math.max(0, sale.total_amount - paid - damage)
+      // Net Payable = total - paid - damage - returns. Floor at 0.
+      const netPayable = Math.max(0, sale.total_amount - paid - damage - returnAmount)
       return {
         sale,
         invoice_no: sale.invoice_no,
         total_amount: sale.total_amount,
         paid_amount: paid,
         damage_amount: damage,
+        return_amount: returnAmount,
         net_payable: netPayable,
         remaining_due: remaining,
       }
@@ -2165,6 +2178,7 @@ export const BillDuesService = {
           total_amount: customer.opening_balance,
           paid_amount: openingPaid,
           damage_amount: 0,
+          return_amount: 0,
           net_payable: openingNetPayable,
           remaining_due: customer.opening_balance - openingPaid,
         }
@@ -2430,6 +2444,29 @@ export const SalesReturnService = {
     }
     const next = maxNum > 0 ? maxNum + 1 : all.length + 1
     return `SR-${year}-${String(next).padStart(4, '0')}`
+  },
+
+  /**
+   * Generate the next Credit Note number (CN-YYYY-0001) for bill-wise
+   * returns/damage claims. Uses max+1 over existing CN- prefixes.
+   */
+  async nextCreditNoteNo(): Promise<string> {
+    const year = new Date().getFullYear()
+    const all = await db.sales_returns.toArray()
+    let maxNum = 0
+    for (const r of all) {
+      const raw = r.return_no ?? ''
+      // Match CN- prefix specifically
+      if (raw.startsWith('CN-')) {
+        const match = raw.match(/(\d+)\s*$/)
+        if (match) {
+          const n = parseInt(match[1], 10)
+          if (!isNaN(n) && n > maxNum) maxNum = n
+        }
+      }
+    }
+    const next = maxNum > 0 ? maxNum + 1 : 1
+    return `CN-${year}-${String(next).padStart(4, '0')}`
   },
 
   async create(r: Omit<SalesReturn, 'id' | 'created_at' | 'return_no'>): Promise<number> {

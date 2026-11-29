@@ -200,7 +200,7 @@ const ENTITY_NULLABLE_STRINGS: Record<string, Set<string>> = {
   // null passes through unchanged instead of being coerced to "".
   damages:             new Set(['notes', 'againstInvoiceNo', 'customerName']),
   purchase_returns:    new Set(['supplierGstin', 'reason']),
-  sales_returns:       new Set(['reason']),
+  sales_returns:       new Set(['reason', 'returnType']),
 }
 
 function isBigIntField(camelName: string): boolean {

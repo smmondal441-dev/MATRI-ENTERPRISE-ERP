@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useRef } from 'react'
 import { useSales, useCustomers, useAllSaleItems, useProducts, useSettings } from '@/lib/hooks/use-erp'
 import { SaleService } from '@/lib/services/repository'
 import {
@@ -72,6 +72,7 @@ import {
   WandSparkles,
   RefreshCw,
   FileDown,
+  X,
 } from 'lucide-react'
 import type { Sale, SaleItem, Product } from '@/lib/db/dexie'
 
@@ -116,6 +117,10 @@ export function SalesLedger() {
   const [mode, setMode] = useState<'All' | 'Cash' | 'Credit'>('All')
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
+  // Smart date filter refs — auto-advance focus
+  const fromDateRef = useRef<HTMLInputElement>(null)
+  const toDateRef = useRef<HTMLInputElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
   // Month filter (default: current month). "all" = All Months.
   const [monthFilter, setMonthFilter] = useState<string>(currentMonthKey())
   // Company / Brand filter
@@ -530,6 +535,7 @@ export function SalesLedger() {
             <div className="relative min-w-0">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
+                ref={searchRef}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search invoice / customer..."
@@ -574,15 +580,65 @@ export function SalesLedger() {
             </Select>
           </div>
 
-          {/* ---- Row 2: From Date, To Date (2-column grid with labels) ---- */}
+          {/* ---- Row 2: From Date, To Date (2-column grid with labels + clear) ---- */}
           <div className="mt-3 grid grid-cols-2 gap-3">
             <div className="min-w-0">
               <Label className="mb-1 block text-xs">From Date</Label>
-              <Input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} className="w-full" />
+              <div className="relative">
+                <Input
+                  ref={fromDateRef}
+                  type="date"
+                  value={fromDate}
+                  onChange={(e) => {
+                    setFromDate(e.target.value)
+                    // Auto-advance to To Date when a complete date is entered
+                    if (e.target.value && toDateRef.current) {
+                      toDateRef.current.focus()
+                    }
+                  }}
+                  onKeyDown={(e) => { if (e.key === 'Escape' || e.key === 'Delete') setFromDate('') }}
+                  className="w-full pr-7"
+                />
+                {fromDate && (
+                  <button
+                    type="button"
+                    onClick={() => setFromDate('')}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                    title="Clear date"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
             <div className="min-w-0">
               <Label className="mb-1 block text-xs">To Date</Label>
-              <Input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} className="w-full" />
+              <div className="relative">
+                <Input
+                  ref={toDateRef}
+                  type="date"
+                  value={toDate}
+                  onChange={(e) => {
+                    setToDate(e.target.value)
+                    // Auto-advance to Search when a complete date is entered
+                    if (e.target.value && searchRef.current) {
+                      searchRef.current.focus()
+                    }
+                  }}
+                  onKeyDown={(e) => { if (e.key === 'Escape' || e.key === 'Delete') setToDate('') }}
+                  className="w-full pr-7"
+                />
+                {toDate && (
+                  <button
+                    type="button"
+                    onClick={() => setToDate('')}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                    title="Clear date"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </CardContent>
@@ -628,7 +684,7 @@ export function SalesLedger() {
                     <TableHead className="text-right">Profit</TableHead>
                     <TableHead className="text-right">Loss</TableHead>
                     <TableHead className="text-right">Margin</TableHead>
-                    <TableHead className="text-right">Actions</TableHead>
+                    <TableHead className="sticky-actions text-right">Actions</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -683,7 +739,7 @@ export function SalesLedger() {
                       <TableCell className="text-right text-xs">
                         {formatNumber(s.total_margin_percent, 1)}%
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="sticky-actions text-right">
                         <div className="flex justify-end gap-1">
                           <Button
                             variant="ghost"

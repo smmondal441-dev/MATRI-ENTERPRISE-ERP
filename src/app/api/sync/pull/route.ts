@@ -704,6 +704,7 @@ export async function GET() {
       sgst: safeNum(pick(r, 'sgst', 'sgst', 0)),
       total_amount: safeNum(pick(r, 'totalAmount', 'total_amount', 0)),
       restock: Boolean(pick(r, 'restock', 'restock', false)),
+      return_type: safeStrNull(pick(r, 'returnType', 'return_type', null)) ?? undefined,
       reason: safeStrNull(pick(r, 'reason', 'reason', null)) ?? undefined,
       created_at: safeISO(pick(r, 'createdAt', 'created_at', null)),
       isSynced: true,

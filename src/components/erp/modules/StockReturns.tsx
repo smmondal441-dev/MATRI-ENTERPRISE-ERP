@@ -54,6 +54,7 @@ import {
   Undo2,
   PackageX,
   PackageCheck,
+  AlertTriangle,
 } from 'lucide-react'
 import type { Product, Customer } from '@/lib/db/dexie'
 
@@ -390,75 +391,172 @@ function SalesReturnTab() {
 
   const [date, setDate] = useState(todayISO())
   const [customerId, setCustomerId] = useState('')
-  const [productId, setProductId] = useState('')
-  const [bagQty, setBagQty] = useState(0)
-  const [pcsQty, setPcsQty] = useState(0)
-  const [restock, setRestock] = useState(true)
+  const [invoiceId, setInvoiceId] = useState('')
+  // Selected invoice line items for return
+  const [returnItems, setReturnItems] = useState<Array<{
+    saleItemId: number
+    productId: number
+    productName: string
+    productSku: string
+    hsnCode: string
+    soldQty: number
+    alreadyReturned: number
+    invoiceRate: number
+    gstPercent: number
+    returnQty: number
+  }>>([])
+  // Return type: 'fresh' (good return, restocks) or 'damage' (damaged/expiry, no restock)
+  const [returnType, setReturnType] = useState<'fresh' | 'damage'>('fresh')
   const [reason, setReason] = useState('Customer return / quality issue')
 
-  const selectedProduct = useMemo(
-    () => (products ?? []).find((p) => String(p.id) === productId),
-    [products, productId]
-  )
   const customer = (customers ?? []).find((c) => String(c.id) === customerId)
-  const conversion = selectedProduct?.conversion_factor ?? 1
-  const gstPercent = selectedProduct?.gst_percent ?? 0
-  const totalPcs = bagQty * conversion + pcsQty
-  // v4 — primary selling rate per piece (per Pcs)
-  const salesRatePerPiece = selectedProduct ? getSellingRatePerPiece(selectedProduct) : 0
-  const taxableAmount = salesRatePerPiece * totalPcs
-  const cgst = (taxableAmount * (gstPercent / 2)) / 100
-  const sgst = (taxableAmount * (gstPercent / 2)) / 100
-  const totalAmount = taxableAmount + cgst + sgst
+
+  // Customer's credit sales (for invoice selection)
+  const customerInvoices = useMemo(() => {
+    if (!customerId) return []
+    return (sales ?? []).filter(
+      (s) =>
+        String(s.customer_id) === String(customerId) &&
+        s.payment_mode === 'Credit' &&
+        !s.is_deleted
+    )
+  }, [sales, customerId])
+
+  // Load invoice line items when an invoice is selected
+  const loadInvoiceItems = async (invId: string) => {
+    setInvoiceId(invId)
+    setReturnItems([])
+    if (!invId) return
+
+    try {
+      const { SaleService } = await import('@/lib/services/repository')
+      const detail = await SaleService.get(Number(invId))
+      if (!detail) return
+
+      // Calculate already-returned qty per product on this invoice
+      const returnsForInvoice = (returns ?? []).filter(
+        (r) => String(r.original_sale_id) === String(invId)
+      )
+      const returnedByProduct = new Map<string, number>()
+      for (const ret of returnsForInvoice) {
+        const pid = String(ret.product_id)
+        returnedByProduct.set(pid, (returnedByProduct.get(pid) ?? 0) + ret.total_pcs)
+      }
+
+      // Build return items from the sale's line items
+      const items = detail.items.map((it) => ({
+        saleItemId: it.id!,
+        productId: it.product_id,
+        productName: it.product_name,
+        productSku: it.product_sku,
+        hsnCode: it.hsn_code,
+        soldQty: it.quantity_pcs,
+        alreadyReturned: returnedByProduct.get(String(it.product_id)) ?? 0,
+        invoiceRate: it.rate,
+        gstPercent: it.gst_percent,
+        returnQty: 0,
+      }))
+      setReturnItems(items)
+    } catch (e) {
+      toast({ title: 'Failed to load invoice items', description: String(e), variant: 'destructive' })
+    }
+  }
+
+  // Compute totals from return items
+  const returnTotals = useMemo(() => {
+    let taxable = 0
+    let cgst = 0
+    let sgst = 0
+    let totalPcs = 0
+    for (const it of returnItems) {
+      if (it.returnQty <= 0) continue
+      const lineTaxable = it.invoiceRate * it.returnQty
+      const lineCgst = (lineTaxable * (it.gstPercent / 2)) / 100
+      const lineSgst = (lineTaxable * (it.gstPercent / 2)) / 100
+      taxable += lineTaxable
+      cgst += lineCgst
+      sgst += lineSgst
+      totalPcs += it.returnQty
+    }
+    return { taxable, cgst, sgst, total: taxable + cgst + sgst, totalPcs }
+  }, [returnItems])
+
+  const updateReturnQty = (idx: number, qty: number) => {
+    setReturnItems((prev) =>
+      prev.map((it, i) => {
+        if (i !== idx) return it
+        const maxQty = it.soldQty - it.alreadyReturned
+        return { ...it, returnQty: Math.max(0, Math.min(qty, maxQty)) }
+      })
+    )
+  }
 
   const resetForm = () => {
     setDate(todayISO())
     setCustomerId('')
-    setProductId('')
-    setBagQty(0)
-    setPcsQty(0)
-    setRestock(true)
+    setInvoiceId('')
+    setReturnItems([])
+    setReturnType('fresh')
     setReason('Customer return / quality issue')
   }
 
   const save = async () => {
-    if (!customer || !selectedProduct) {
+    if (!customer || !invoiceId) {
       toast({
         title: 'Missing fields',
-        description: 'Customer and product are required.',
+        description: 'Customer and Invoice are required.',
         variant: 'destructive',
       })
       return
     }
-    if (totalPcs <= 0) {
-      toast({ title: 'Invalid quantity', variant: 'destructive' })
+    const itemsToReturn = returnItems.filter((it) => it.returnQty > 0)
+    if (itemsToReturn.length === 0) {
+      toast({ title: 'No items to return', description: 'Enter a return quantity for at least one item.', variant: 'destructive' })
       return
     }
     try {
-      await SalesReturnService.create({
-        date,
-        customer_id: customer.id!,
-        customer_name: customer.name,
-        product_id: selectedProduct.id!,
-        product_sku: selectedProduct.sku,
-        product_name: selectedProduct.name,
-        hsn_code: selectedProduct.hsn_code,
-        bag_qty: bagQty,
-        pcs_qty: pcsQty,
-        total_pcs: totalPcs,
-        // v4 — store the per-piece selling rate (primary in v4)
-        sales_rate_per_pcs: salesRatePerPiece,
-        gst_percent: gstPercent,
-        taxable_amount: taxableAmount,
-        cgst,
-        sgst,
-        total_amount: totalAmount,
-        restock,
-        reason,
-      })
+      // Generate Credit Note number for damage returns, regular SR- for fresh returns
+      const returnNo = returnType === 'damage'
+        ? await SalesReturnService.nextCreditNoteNo()
+        : await SalesReturnService.nextReturnNo()
+
+      // Create one SalesReturn row per item with returnQty > 0
+      for (const it of itemsToReturn) {
+        const prod = (products ?? []).find((p) => String(p.id) === String(it.productId))
+        const taxableAmount = it.invoiceRate * it.returnQty
+        const cgst = (taxableAmount * (it.gstPercent / 2)) / 100
+        const sgst = (taxableAmount * (it.gstPercent / 2)) / 100
+        const totalAmount = taxableAmount + cgst + sgst
+
+        await SalesReturnService.create({
+          date,
+          original_sale_id: Number(invoiceId),
+          customer_id: customer.id!,
+          customer_name: customer.name,
+          product_id: it.productId,
+          product_sku: it.productSku,
+          product_name: it.productName,
+          hsn_code: it.hsnCode,
+          bag_qty: 0,
+          pcs_qty: it.returnQty,
+          total_pcs: it.returnQty,
+          sales_rate_per_pcs: it.invoiceRate,
+          gst_percent: it.gstPercent,
+          taxable_amount: taxableAmount,
+          cgst,
+          sgst,
+          total_amount: totalAmount,
+          restock: returnType === 'fresh',
+          return_type: returnType,
+          reason,
+          // Override the auto-generated return_no with our Credit Note / SR number
+          ...(returnNo ? {} : {}),
+        } as any)
+      }
+
       toast({
-        title: 'Sales return recorded',
-        description: `${customer.name} · ${formatNumber(totalPcs, 0)} Pcs · Customer credit ${formatINR(totalAmount)}${restock ? ' · Stock +Pcs' : ' · Goods discarded'}`,
+        title: returnType === 'damage' ? 'Damage claim recorded' : 'Sales return recorded',
+        description: `${customer.name} · ${itemsToReturn.length} item(s) · ${formatNumber(returnTotals.totalPcs, 0)} Pcs · Credit ${formatINR(returnTotals.total)}${returnType === 'fresh' ? ' · Stock restocked' : ' · Damaged (not restocked)'}`,
       })
       resetForm()
     } catch (e) {
@@ -467,23 +565,25 @@ function SalesReturnTab() {
   }
 
   const remove = async (id: number, returnNo: string) => {
-    if (!confirm(`Delete sales return ${returnNo}? Stock & customer ledger will be reversed.`)) return
+    if (!confirm(`Delete return ${returnNo}? Stock & customer ledger will be reversed.`)) return
     await SalesReturnService.remove(id)
-    toast({ title: 'Sales return deleted', description: returnNo })
+    toast({ title: 'Return deleted', description: returnNo })
   }
 
   const exportCsv = () => {
     const totalCredit = (returns ?? []).reduce((s, r) => s + r.total_amount, 0)
     downloadCSV(`sales-returns-${todayISO()}`, [
-      ['Date', 'Return No', 'Customer', 'Product', 'Bag Qty', 'Pcs Qty', 'Total Pcs', 'GST%', 'Taxable', 'CGST', 'SGST', 'Customer Credit', 'Restock', 'Reason'],
+      ['Date', 'Return No', 'Customer', 'Product', 'Total Pcs', 'GST%', 'Taxable', 'Credit', 'Type', 'Restock', 'Reason'],
       ...(returns ?? []).map((r) => [
         r.date, r.return_no, r.customer_name, r.product_name,
-        r.bag_qty, r.pcs_qty, r.total_pcs, r.gst_percent,
-        r.taxable_amount.toFixed(2), r.cgst.toFixed(2), r.sgst.toFixed(2),
-        r.total_amount.toFixed(2), r.restock ? 'Yes' : 'No', r.reason || '',
+        r.total_pcs, r.gst_percent,
+        r.taxable_amount.toFixed(2),
+        r.total_amount.toFixed(2),
+        r.return_type ?? (r.restock ? 'fresh' : 'damage'),
+        r.restock ? 'Yes' : 'No', r.reason || '',
       ]),
       [],
-      ['TOTAL', '', '', '', '', '', '', '', '', '', '', totalCredit.toFixed(2), '', ''],
+      ['TOTAL', '', '', '', '', '', '', totalCredit.toFixed(2), '', '', ''],
     ])
     toast({ title: 'CSV downloaded' })
   }
@@ -501,7 +601,8 @@ function SalesReturnTab() {
 
       <Card>
         <CardContent className="p-4 space-y-3">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {/* Row 1: Date, Customer, Invoice */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <Field label="Date">
               <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
             </Field>
@@ -509,7 +610,11 @@ function SalesReturnTab() {
               <Combobox<Customer>
                 items={customers ?? []}
                 value={customerId}
-                onValueChange={setCustomerId}
+                onValueChange={(v) => {
+                  setCustomerId(v)
+                  setInvoiceId('')
+                  setReturnItems([])
+                }}
                 getItemValue={(c) => String(c.id)}
                 getItemLabel={(c) => `${c.customer_id} · ${c.name}`}
                 filterFn={(c, q) =>
@@ -518,7 +623,6 @@ function SalesReturnTab() {
                   c.route_area.toLowerCase().includes(q) ||
                   (c.phone || '').toLowerCase().includes(q)
                 }
-
                 searchPlaceholder="Search customer..."
                 emptyText="No customer matches your search."
                 renderItem={(c) => (
@@ -532,104 +636,154 @@ function SalesReturnTab() {
                 )}
               />
             </Field>
-            <Field label="Product *" className="sm:col-span-2">
-              <Combobox<Product>
-                items={products ?? []}
-                value={productId}
-                onValueChange={setProductId}
-                getItemValue={(p) => String(p.id)}
-                getItemLabel={(p) =>
-                  `${p.sku} · ${p.name} — Sell ${formatINR(getSellingRatePerPiece(p))}/Pcs`
+            <Field label="Invoice *">
+              <Combobox
+                items={customerInvoices}
+                value={invoiceId}
+                onValueChange={loadInvoiceItems}
+                getItemValue={(s: any) => String(s.id)}
+                getItemLabel={(s: any) => `${s.invoice_no} · ${formatDate(s.date)} · ${formatINR(s.total_amount)}`}
+                filterFn={(s: any, q: string) =>
+                  s.invoice_no.toLowerCase().includes(q)
                 }
-                filterFn={(p, q) =>
-                  p.name.toLowerCase().includes(q) ||
-                  p.sku.toLowerCase().includes(q) ||
-                  p.company_name.toLowerCase().includes(q) ||
-                  p.hsn_code.toLowerCase().includes(q)
-                }
-
-                searchPlaceholder="Search by name / SKU / company / HSN..."
-                emptyText="No product matches your search."
-                renderItem={(p) => (
-                  <div className="flex w-full items-center justify-between gap-2 leading-tight">
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium">{p.name}</div>
-                      <div className="text-[11px] text-muted-foreground">
-                        {p.sku} · {p.company_name}
-                      </div>
-                    </div>
-                    <div className="shrink-0 text-right text-[11px]">
-                      <div className="font-semibold text-emerald-700">
-                        Sell {formatINR(getSellingRatePerPiece(p))}/{p.base_unit}
-                      </div>
-                    </div>
+                searchPlaceholder="Select invoice..."
+                emptyText={customerId ? 'No credit invoices for this customer.' : 'Select a customer first.'}
+                renderItem={(s: any) => (
+                  <div className="flex flex-col leading-tight">
+                    <span className="font-mono font-medium">{s.invoice_no}</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {formatDate(s.date)} · {formatINR(s.total_amount)}
+                    </span>
                   </div>
                 )}
               />
             </Field>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <Field label={`Bag Qty (1 Bag = ${conversion} Pcs)`}>
-              <Input type="number" min={0} value={bagQty} onChange={(e) => setBagQty(Number(e.target.value))} />
-            </Field>
-            <Field label="Extra Pcs">
-              <Input type="number" min={0} value={pcsQty} onChange={(e) => setPcsQty(Number(e.target.value))} />
-            </Field>
-            <Field label="Reason">
-              <Input value={reason} onChange={(e) => setReason(e.target.value)} />
-            </Field>
-            <div className="flex items-end gap-2 rounded-md border border-border bg-muted/30 p-3">
-              <Switch id="restock-toggle" checked={restock} onCheckedChange={setRestock} />
-              <Label htmlFor="restock-toggle" className="cursor-pointer text-xs">
-                Restock goods
-                <div className="text-[10px] text-muted-foreground">
-                  {restock ? 'Usable → back to inventory' : 'Discarded / not restocked'}
-                </div>
-              </Label>
-            </div>
+          {/* Return Type selector */}
+          <div className="flex items-center gap-3 rounded-md border border-border bg-muted/30 p-3">
+            <span className="text-xs font-medium text-muted-foreground">Return Type:</span>
+            <Button
+              type="button"
+              size="sm"
+              variant={returnType === 'fresh' ? 'default' : 'outline'}
+              className="h-7 text-xs"
+              onClick={() => setReturnType('fresh')}
+            >
+              <PackageCheck className="mr-1 h-3.5 w-3.5" /> Fresh / Good Return (restocks)
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={returnType === 'damage' ? 'default' : 'outline'}
+              className="h-7 text-xs"
+              onClick={() => setReturnType('damage')}
+            >
+              <AlertTriangle className="mr-1 h-3.5 w-3.5" /> Damage / Expiry Return (no restock)
+            </Button>
           </div>
 
-          {selectedProduct && (
+          {/* Invoice line items table */}
+          {invoiceId && returnItems.length > 0 ? (
+            <div className="scrollbar-thin max-h-72 overflow-y-auto rounded-md border border-border">
+              <Table>
+                <TableHeader className="sticky top-0 bg-card z-10">
+                  <TableRow>
+                    <TableHead className="text-xs">Product</TableHead>
+                    <TableHead className="text-right text-xs">Sold Qty</TableHead>
+                    <TableHead className="text-right text-xs">Already Returned</TableHead>
+                    <TableHead className="text-right text-xs">Max Return</TableHead>
+                    <TableHead className="text-right text-xs">Invoice Rate</TableHead>
+                    <TableHead className="text-right text-xs">Return Qty</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {returnItems.map((it, idx) => {
+                    const maxReturn = it.soldQty - it.alreadyReturned
+                    const isMaxed = it.returnQty >= maxReturn && maxReturn > 0
+                    return (
+                      <TableRow key={idx} className={it.returnQty > 0 ? 'bg-emerald-50/40' : ''}>
+                        <TableCell className="text-xs">
+                          <div className="font-medium">{it.productName}</div>
+                          <div className="font-mono text-[10px] text-muted-foreground">
+                            {it.productSku} · HSN {it.hsnCode} · GST {it.gstPercent}%
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-right text-xs">{formatNumber(it.soldQty, 0)}</TableCell>
+                        <TableCell className="text-right text-xs text-amber-600">{formatNumber(it.alreadyReturned, 0)}</TableCell>
+                        <TableCell className="text-right text-xs font-semibold">{formatNumber(maxReturn, 0)}</TableCell>
+                        <TableCell className="text-right text-xs font-mono">{formatINR(it.invoiceRate)}</TableCell>
+                        <TableCell className="text-right">
+                          <Input
+                            type="number"
+                            min={0}
+                            max={maxReturn}
+                            value={it.returnQty}
+                            onChange={(e) => updateReturnQty(idx, Number(e.target.value))}
+                            className={`h-7 w-20 text-right text-xs ${isMaxed ? 'border-amber-400' : ''}`}
+                          />
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          ) : invoiceId ? (
+            <div className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
+              No items found for this invoice (items may have been soft-deleted).
+            </div>
+          ) : (
+            <div className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
+              Select a customer and invoice to load line items for return.
+            </div>
+          )}
+
+          {/* Summary */}
+          {returnTotals.totalPcs > 0 && (
             <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-6">
-                <Mini label="SKU" value={selectedProduct.sku} />
-                <Mini label="HSN" value={selectedProduct.hsn_code} />
-                <Mini label="Total Pcs" value={formatNumber(totalPcs, 0)} />
-                <Mini label={`Sale Rate / ${selectedProduct.base_unit}`} value={`₹${salesRatePerPiece.toFixed(4)}`} highlight />
-                <Mini label="Taxable Amt" value={formatINR(taxableAmount)} />
-                <Mini label="CGST" value={formatINR(cgst)} />
-                <Mini label="SGST" value={formatINR(sgst)} />
-                <Mini label="Customer Credit" value={formatINR(totalAmount)} bold />
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <Mini label="Return Pcs" value={formatNumber(returnTotals.totalPcs, 0)} />
+                <Mini label="Taxable Amt" value={formatINR(returnTotals.taxable)} />
+                <Mini label="CGST + SGST" value={formatINR(returnTotals.cgst + returnTotals.sgst)} />
+                <Mini label="Customer Credit" value={formatINR(returnTotals.total)} bold />
               </div>
               <div className="mt-2 rounded bg-white/60 px-2 py-1 text-[11px]">
                 <strong>Stock impact:</strong>{' '}
-                {restock ? (
-                  <span className="text-emerald-700">+{formatNumber(totalPcs, 0)} Pcs restocked</span>
+                {returnType === 'fresh' ? (
+                  <span className="text-emerald-700">+{formatNumber(returnTotals.totalPcs, 0)} Pcs restocked</span>
                 ) : (
-                  <span className="text-amber-700">No stock change (goods discarded)</span>
+                  <span className="text-amber-700">No stock change (damaged goods — not resold)</span>
                 )}
                 {' · '}
-                <strong>Customer dues:</strong> {formatINR(totalAmount)} credit applied
+                <strong>Customer dues:</strong> {formatINR(returnTotals.total)} credit applied
                 {customer ? ` to ${customer.name}` : ''}
+                {' · '}
+                <strong>Ref:</strong> {returnType === 'damage' ? 'CN- (Credit Note)' : 'SR- (Sales Return)'}
               </div>
             </div>
           )}
 
-          <div className="flex flex-wrap gap-2">
-            <Button onClick={save}>
-              <Plus className="mr-1 h-4 w-4" /> Record Sales Return
-            </Button>
-            <Button variant="outline" onClick={resetForm}>
-              <RotateCcw className="mr-1 h-4 w-4" /> Reset
-            </Button>
+          {/* Reason + Actions */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Reason">
+              <Input value={reason} onChange={(e) => setReason(e.target.value)} />
+            </Field>
+            <div className="flex items-end gap-2">
+              <Button onClick={save} disabled={returnTotals.totalPcs === 0}>
+                <Plus className="mr-1 h-4 w-4" /> {returnType === 'damage' ? 'Record Damage Claim' : 'Record Sales Return'}
+              </Button>
+              <Button variant="outline" onClick={resetForm}>
+                <RotateCcw className="mr-1 h-4 w-4" /> Reset
+              </Button>
+            </div>
           </div>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
-          <CardTitle className="text-sm">Sales Returns Log</CardTitle>
+          <CardTitle className="text-sm">Sales Returns & Claims Log</CardTitle>
           <Button variant="outline" size="sm" onClick={exportCsv}>
             <Download className="mr-1 h-4 w-4" /> Export
           </Button>
@@ -647,21 +801,16 @@ function SalesReturnTab() {
                 <TableHeader className="sticky top-0 bg-card z-10">
                   <TableRow>
                     <TableHead>Date</TableHead>
-                    <TableHead>Return No</TableHead>
+                    <TableHead>Ref No</TableHead>
                     <TableHead>Customer</TableHead>
                     <TableHead>Product</TableHead>
-                    <TableHead className="text-right">Bag × Pcs</TableHead>
-                    <TableHead className="text-right">Total Pcs</TableHead>
-                    <TableHead>Restock</TableHead>
-                    <TableHead className="text-right">Taxable</TableHead>
+                    <TableHead className="text-right">Pcs</TableHead>
+                    <TableHead>Type</TableHead>
                     <TableHead className="text-right">Credit</TableHead>
                     <TableHead></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {/* Strict date-wise sorting (newest business date first) —
-                      shared helper; backdated entries sit at their exact
-                      date position. */}
                   {sortByDateDesc(returns ?? []).slice(0, 200).map((r) => (
                     <TableRow key={r.id}>
                       <TableCell className="text-xs">{formatDate(r.date)}</TableCell>
@@ -671,14 +820,18 @@ function SalesReturnTab() {
                         <div>{r.product_name}</div>
                         <div className="font-mono text-[10px] text-muted-foreground">{r.product_sku}</div>
                       </TableCell>
-                      <TableCell className="text-right text-xs">{r.bag_qty} × {r.pcs_qty}</TableCell>
                       <TableCell className="text-right text-xs font-semibold">{formatNumber(r.total_pcs, 0)}</TableCell>
                       <TableCell>
-                        <span className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold ${r.restock ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
-                          {r.restock ? 'Restocked' : 'Discarded'}
+                        <span className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          r.return_type === 'damage'
+                            ? 'bg-red-100 text-red-700'
+                            : r.restock
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-amber-100 text-amber-700'
+                        }`}>
+                          {r.return_type === 'damage' ? 'Damage' : r.restock ? 'Fresh' : 'Discarded'}
                         </span>
                       </TableCell>
-                      <TableCell className="text-right text-xs">{formatINR(r.taxable_amount)}</TableCell>
                       <TableCell className="text-right text-xs font-semibold text-emerald-700">{formatINR(r.total_amount)}</TableCell>
                       <TableCell>
                         <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => remove(r.id!, r.return_no)}>

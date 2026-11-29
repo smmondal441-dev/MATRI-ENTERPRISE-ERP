@@ -1030,9 +1030,11 @@ function BillAllocationTable({
               <TableHead className="text-[10px]">Date</TableHead>
               <TableHead className="text-right text-[10px]">Total</TableHead>
               <TableHead className="text-right text-[10px]">Paid</TableHead>
-              {/* Task 2 — Damage adjustment column */}
-              <TableHead className="text-right text-[10px]">Damage Adj.</TableHead>
-              {/* Task 2 — Net Payable = Total - Paid - Damage (the amount to allocate) */}
+              {/* Damage adjustment column */}
+              <TableHead className="text-right text-[10px]">Dmg Adj.</TableHead>
+              {/* Return/Claim column */}
+              <TableHead className="text-right text-[10px]">Return/Claim</TableHead>
+              {/* Net Payable = Total - Paid - Damage - Returns (the amount to allocate) */}
               <TableHead className="text-right text-[10px]">Net Payable</TableHead>
               <TableHead className="text-right text-[10px]">Paying Now</TableHead>
             </TableRow>
@@ -1082,6 +1084,16 @@ function BillAllocationTable({
                       <span className="text-muted-foreground">—</span>
                     )}
                   </TableCell>
+                  {/* Return/Claim column — shows sales returns + damage claims */}
+                  <TableCell className="text-right text-[10px]">
+                    {b.return_amount > 0 ? (
+                      <span className="font-semibold text-purple-600">
+                        −{formatINR(b.return_amount)}
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground">—</span>
+                    )}
+                  </TableCell>
                   {/* Net Payable — the headline number for allocation */}
                   <TableCell className="text-right text-[10px]">
                     <span
@@ -1092,7 +1104,7 @@ function BillAllocationTable({
                             : 'font-semibold text-blue-700'
                           : 'text-emerald-600'
                       }
-                      title="Total − Paid − Damage Adjustment"
+                      title="Total − Paid − Damage − Returns/Claims"
                     >
                       {formatINR(b.net_payable)}
                     </span>

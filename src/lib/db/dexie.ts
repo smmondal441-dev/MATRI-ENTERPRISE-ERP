@@ -323,6 +323,8 @@ export interface SalesReturn {
   sgst: number
   total_amount: number // credit value to customer
   restock: boolean // true → goods re-enter inventory; false → goods discarded
+  // Bill-wise return type: 'fresh' (good return, restocks) or 'damage' (damaged/expiry, does NOT restock)
+  return_type?: 'fresh' | 'damage'
   reason?: string
   created_at: string
 

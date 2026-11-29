@@ -33,12 +33,12 @@ export function StatCard({
 }: StatCardProps) {
   return (
     <Card className={cn('overflow-hidden', variantStyles[variant], className)}>
-      <CardContent className="flex items-start justify-between gap-3 p-4 lg:p-5">
+      <CardContent className="flex items-start justify-between gap-2 p-4 lg:p-5">
         <div className="min-w-0">
           <div className="text-xs font-medium uppercase tracking-wider opacity-75">
             {label}
           </div>
-          <div className="mt-1 truncate text-xl font-semibold lg:text-2xl">
+          <div className="mt-1 text-lg font-bold whitespace-nowrap lg:text-xl">
             {value}
           </div>
           {hint && (

@@ -316,6 +316,7 @@ model SalesReturn {
   sgst                Float
   totalAmount         Float    @map("total_amount")
   restock             Boolean
+  returnType          String?  @map("return_type")
   reason              String?
   createdAt           DateTime @map("created_at")
   syncedAt            DateTime? @map("synced_at")

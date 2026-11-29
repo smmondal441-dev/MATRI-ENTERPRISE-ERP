@@ -301,6 +301,7 @@ const EXPECTED_SCHEMA = {
     { name: 'sgst', sqlType: 'REAL', nullable: false },
     { name: 'total_amount', sqlType: 'REAL', nullable: false },
     { name: 'restock', sqlType: 'INTEGER', nullable: false, default: '0' },
+    { name: 'return_type', sqlType: 'TEXT', nullable: true },
     { name: 'reason', sqlType: 'TEXT', nullable: true },
     { name: 'created_at', sqlType: 'TEXT', nullable: false },
     { name: 'synced_at', sqlType: 'TEXT', nullable: true },
