@@ -28,7 +28,15 @@ import {
   RefreshCw,
   Cloud,
   CloudOff,
+  Printer,
 } from 'lucide-react'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 
 export function Settings() {
   const settings = useSettings()
@@ -44,6 +52,7 @@ export function Settings() {
   const [bankDetails, setBankDetails] = useState(
     'Bandhan Bank, Rajpur Branch | A/c No: 20100077079708 | IFSC: BDBL0001028'
   )
+  const [printFormat, setPrintFormat] = useState<string>('half-a4')
 
   // v5 — live sync state
   const [syncState, setSyncState] = useState<SyncState>(() => getSyncState())
@@ -62,6 +71,7 @@ export function Settings() {
         settings.bank_details ||
           'Bandhan Bank, Rajpur Branch | A/c No: 20100077079708 | IFSC: BDBL0001028'
       )
+      setPrintFormat(settings.print_format || 'half-a4')
     }
   }, [settings])
 
@@ -82,6 +92,7 @@ export function Settings() {
         state,
         invoice_prefix: invoicePrefix,
         bank_details: bankDetails,
+        print_format: printFormat,
       })
       toast({ title: 'Settings saved', description: storeName })
     } catch (e) {
@@ -216,6 +227,26 @@ export function Settings() {
                 className="text-xs"
               />
             </Field>
+            {/* Print Format selector — drives the @page size for all invoice prints */}
+            <div>
+              <Label className="mb-1 block text-xs font-medium text-foreground">
+                <Printer className="mr-1 inline h-3.5 w-3.5" /> Print Format (default paper size)
+              </Label>
+              <Select value={printFormat} onValueChange={setPrintFormat}>
+                <SelectTrigger className="text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="half-a4">Half-A4 Landscape (210×148mm)</SelectItem>
+                  <SelectItem value="a4">Full A4 Portrait (210×297mm)</SelectItem>
+                  <SelectItem value="thermal-80mm">Thermal Roll 80mm</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="mt-1 text-[10px] text-muted-foreground">
+                Used for all invoice prints across POS, Sales Ledger, and Reprint.
+                Change anytime — saved to Dexie & synced to Turso.
+              </p>
+            </div>
             <Button onClick={save}>
               <Save className="mr-1 h-4 w-4" /> Save Settings
             </Button>

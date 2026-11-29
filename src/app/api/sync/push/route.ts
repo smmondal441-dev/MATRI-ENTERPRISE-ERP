@@ -194,7 +194,7 @@ const ENTITY_NULLABLE_STRINGS: Record<string, Set<string>> = {
   sales:               new Set(),
   sale_items:          new Set(),
   collections:         new Set(['notes', 'billAllocations']),
-  distributor_settings: new Set(['subtitle', 'logoUrl', 'bankDetails']),
+  distributor_settings: new Set(['subtitle', 'logoUrl', 'bankDetails', 'printFormat']),
   // NOTE: Damage.reason is NON-NULL String in the schema — do NOT list it here.
   // customerName is nullable (optional String? on Damage model) — listed so
   // null passes through unchanged instead of being coerced to "".

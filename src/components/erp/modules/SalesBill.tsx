@@ -11,6 +11,13 @@ import {
   type SaleDraftItem,
 } from '@/lib/services/repository'
 import {
+  buildInvoiceHtml,
+  buildPrintCss,
+  printInvoiceInIframe,
+  type PrintFormat,
+} from '@/lib/print/printUtils'
+import { downloadInvoicePdf } from '@/lib/print/downloadPdf'
+import {
   formatINR,
   formatNumber,
   amountToWords,
@@ -48,6 +55,7 @@ import {
   Save,
   RotateCcw,
   X,
+  FileDown,
 } from 'lucide-react'
 import type { Product, Sale, Customer } from '@/lib/db/dexie'
 
@@ -701,39 +709,13 @@ interface PrintableProps {
   onClose: () => void
 }
 
-// ---- Paper size options for the print preview ----
-// Half-A4 landscape (210×148mm) is the default — cutting an A4 sheet
-// horizontally in half produces this size, standard in Indian FMCG.
-type PaperSize = 'half-a4' | 'a5-portrait' | 'a4'
-
-// On-screen preview max-width per paper size (matches the printable area
-// after margins). In print mode, globals.css caps at 200mm.
-const PAPER_PREVIEW_WIDTH: Record<PaperSize, string> = {
+// ---- On-screen preview max-width per paper format ----
+// In print mode, the iframe carries its own CSS; this is only for the
+// on-screen modal preview.
+const PAPER_PREVIEW_WIDTH: Record<PrintFormat, string> = {
   'half-a4': '200mm',
-  'a5-portrait': '148mm',
   'a4': '190mm',
-}
-
-// @page CSS rule injected dynamically so the browser's print dialog uses
-// the correct paper size. A dynamic <style> element is the only reliable
-// cross-browser way to switch @page at runtime (CSS attribute selectors
-// cannot nest @page).
-const PAPER_PAGE_CSS: Record<PaperSize, string> = {
-  'half-a4': '@media print { @page { margin: 5mm; size: A5 landscape; } }',
-  'a5-portrait': '@media print { @page { margin: 5mm; size: A5 portrait; } }',
-  'a4': '@media print { @page { margin: 8mm; size: A4 portrait; } }',
-}
-
-function getSavedPaperSize(): PaperSize {
-  try {
-    const saved = localStorage.getItem('matri.invoice.paperSize')
-    if (saved === 'half-a4' || saved === 'a5-portrait' || saved === 'a4') {
-      return saved
-    }
-  } catch {
-    // localStorage may be disabled — fall through to default
-  }
-  return 'half-a4'
+  'thermal-80mm': '80mm',
 }
 
 // Hardcoded store branding — the printed memo always shows these exact values.
@@ -747,37 +729,22 @@ const BANK_AC_NAME = 'MATRI ENTERPRISE'
 const BANK_AC_NO = '20100077079708'
 const BANK_IFSC = 'BDBL0001028'
 
-export function PrintableInvoice({ sale, items, store: _store, customer, onClose }: PrintableProps) {
-  // store is intentionally unused — all branding is hardcoded above.
-  void _store
-
-  // ---- Paper size state (persisted in localStorage) ----
-  const [paperSize, setPaperSize] = useState<PaperSize>(getSavedPaperSize)
-
-  // Inject a dynamic <style id="print-page-style"> element with the correct
-  // @page rule for the selected paper size. Updated whenever paperSize changes
-  // and removed on unmount so the attribute never leaks between modals.
-  useEffect(() => {
-    const styleId = 'print-page-style'
-    let el = document.getElementById(styleId) as HTMLStyleElement | null
-    if (!el) {
-      el = document.createElement('style')
-      el.id = styleId
-      document.head.appendChild(el)
-    }
-    el.textContent = PAPER_PAGE_CSS[paperSize]
-    // Persist the user's choice
+export function PrintableInvoice({ sale, items, store, customer, onClose }: PrintableProps) {
+  // ---- Determine print format from Settings (fallback to localStorage) ----
+  const getFormat = (): PrintFormat => {
+    const f = store?.print_format
+    if (f === 'half-a4' || f === 'a4' || f === 'thermal-80mm') return f
     try {
-      localStorage.setItem('matri.invoice.paperSize', paperSize)
-    } catch {
-      // localStorage may be disabled — silently ignore
-    }
-    return () => {
-      // Remove the dynamic style on unmount so it doesn't leak into other
-      // print contexts (e.g. DSR print).
-      const removed = document.getElementById(styleId)
-      if (removed) removed.remove()
-    }
+      const saved = localStorage.getItem('matri.invoice.paperSize')
+      if (saved === 'half-a4' || saved === 'a4' || saved === 'thermal-80mm') return saved
+    } catch { /* ignore */ }
+    return 'half-a4'
+  }
+  const [paperSize, setPaperSize] = useState<PrintFormat>(getFormat)
+
+  // Sync format changes to localStorage for backward compat
+  useEffect(() => {
+    try { localStorage.setItem('matri.invoice.paperSize', paperSize) } catch { /* ignore */ }
   }, [paperSize])
 
   const partyName = customer?.name ?? sale.customer_name
@@ -788,43 +755,42 @@ export function PrintableInvoice({ sale, items, store: _store, customer, onClose
   const gstPercentForDisplay = items[0]?.gst_percent ?? 0
   const gstHalfPct = gstPercentForDisplay / 2
 
-  // ---- Print handler: temporarily set document.title so "Save as PDF"
-  // auto-names the file after this invoice, then restore after print. ----
+  // ---- Print handler: isolated iframe direct print ----
   const handlePrint = () => {
-    const originalTitle = document.title
-    document.title = `${sale.invoice_no}_${partyName}`
-    // Restore after print dialog closes (afterprint fires in most browsers).
-    const restore = () => {
-      document.title = originalTitle
-      window.removeEventListener('afterprint', restore)
-    }
-    window.addEventListener('afterprint', restore)
-    // Fallback: restore after 5s in case afterprint doesn't fire.
-    setTimeout(() => {
-      document.title = originalTitle
-      window.removeEventListener('afterprint', restore)
-    }, 5000)
-    window.print()
+    const html = buildInvoiceHtml(sale, items as any, customer, paperSize)
+    const css = buildPrintCss(paperSize)
+    printInvoiceInIframe(html, css)
+  }
+
+  // ---- Download PDF handler: opens print dialog with pre-filled filename ----
+  const handleDownloadPdf = () => {
+    const html = buildInvoiceHtml(sale, items as any, customer, paperSize)
+    const css = buildPrintCss(paperSize)
+    const filename = `${sale.invoice_no}_${partyName}`
+    downloadInvoicePdf(html, css, filename)
   }
 
   return (
     <div className="print-modal-root no-print-bg fixed inset-0 z-[100] flex items-start justify-center overflow-y-auto bg-black/50 p-4">
       <div className="my-4 w-full max-w-3xl">
-        {/* Action bar — paper-size selector + Print / Close */}
+        {/* Action bar — paper-size selector + Print + Download PDF + Close */}
         <div className="no-print mb-2 flex flex-wrap items-center justify-end gap-2">
           <span className="text-xs text-muted-foreground">Paper:</span>
-          <Select value={paperSize} onValueChange={(v) => setPaperSize(v as PaperSize)}>
+          <Select value={paperSize} onValueChange={(v) => setPaperSize(v as PrintFormat)}>
             <SelectTrigger className="h-8 w-[210px] text-xs">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="half-a4">Half-A4 Landscape (210×148mm)</SelectItem>
-              <SelectItem value="a5-portrait">A5 Portrait (148×210mm)</SelectItem>
               <SelectItem value="a4">Full A4 (210×297mm)</SelectItem>
+              <SelectItem value="thermal-80mm">Thermal Roll 80mm</SelectItem>
             </SelectContent>
           </Select>
           <Button variant="outline" onClick={handlePrint}>
             <Printer className="mr-1 h-4 w-4" /> Print
+          </Button>
+          <Button variant="outline" onClick={handleDownloadPdf}>
+            <FileDown className="mr-1 h-4 w-4" /> Download PDF
           </Button>
           <Button variant="ghost" onClick={onClose}>
             <X className="mr-1 h-4 w-4" /> Close

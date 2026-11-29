@@ -16,13 +16,21 @@
 //   - Loose: shows a single "Qty (Kg/Gm)" input (bag_qty forced to 0)
 // ============================================================================
 
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useRef } from 'react'
 import { useProducts, usePurchases } from '@/lib/hooks/use-erp'
 import {
   PurchaseService,
+  ProductService,
   getPurchaseRatePerOuterUnit,
   type PurchaseDraftItem,
 } from '@/lib/services/repository'
+import {
+  scanImageOnline,
+  scanImageOffline,
+  buildScanLines,
+  type ScanLine,
+  type ScanResult,
+} from '@/lib/ocr/invoiceScanner'
 import {
   formatINR,
   formatNumber,
@@ -55,6 +63,13 @@ import {
 } from '@/components/ui/table'
 import { useToast } from '@/hooks/use-toast'
 import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogFooter,
+} from '@/components/ui/dialog'
+import {
   Trash2,
   Truck,
   Plus,
@@ -66,6 +81,14 @@ import {
   Pencil,
   Search,
   CalendarX,
+  ScanLine as ScanIcon,
+  Camera,
+  Upload,
+  Loader2,
+  CheckCircle2,
+  PlusCircle,
+  Video,
+  VideoOff,
 } from 'lucide-react'
 
 // ---- Cart line interface ----
@@ -234,6 +257,321 @@ export function PurchaseEntry() {
     setSupplierName('')
     setSupplierGstin('')
     setCart([])
+  }
+
+  // ---- Scan Bill / Rate List modal state ----
+  const [scanOpen, setScanOpen] = useState(false)
+  const [scanMode, setScanMode] = useState<'auto' | 'offline'>('auto')
+  const [scanning, setScanning] = useState(false)
+  const [scanLines, setScanLines] = useState<ScanLine[]>([])
+  const [scanHeader, setScanHeader] = useState<{ supplier: string; invoiceNo: string; date: string }>(
+    { supplier: '', invoiceNo: '', date: '' }
+  )
+  const [confirming, setConfirming] = useState(false)
+  const [offlineFallback, setOfflineFallback] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  // ---- Webcam state ----
+  const [webcamActive, setWebcamActive] = useState(false)
+  const webcamStreamRef = useRef<MediaStream | null>(null)
+  const webcamVideoRef = useRef<HTMLVideoElement>(null)
+  const webcamCanvasRef = useRef<HTMLCanvasElement>(null)
+
+  // ---- Webcam: start camera stream ----
+  const startWebcam = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+        audio: false,
+      })
+      webcamStreamRef.current = stream
+      if (webcamVideoRef.current) {
+        webcamVideoRef.current.srcObject = stream
+        await webcamVideoRef.current.play().catch(() => {})
+      }
+      setWebcamActive(true)
+    } catch (e: any) {
+      toast({
+        title: 'Webcam unavailable',
+        description: e?.message || 'Could not access camera. Check browser permissions or use file upload instead.',
+        variant: 'destructive',
+      })
+    }
+  }
+
+  // ---- Webcam: stop all tracks ----
+  const stopWebcam = () => {
+    if (webcamStreamRef.current) {
+      webcamStreamRef.current.getTracks().forEach((t) => t.stop())
+      webcamStreamRef.current = null
+    }
+    if (webcamVideoRef.current) {
+      webcamVideoRef.current.srcObject = null
+    }
+    setWebcamActive(false)
+  }
+
+  // ---- Webcam: capture a snapshot from the video frame ----
+  const captureSnapshot = () => {
+    const video = webcamVideoRef.current
+    const canvas = webcamCanvasRef.current
+    if (!video || !canvas) return
+    const w = video.videoWidth || 1280
+    const h = video.videoHeight || 720
+    canvas.width = w
+    canvas.height = h
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.drawImage(video, 0, 0, w, h)
+    canvas.toBlob((blob) => {
+      if (blob) {
+        const file = new File([blob], `webcam-snapshot-${Date.now()}.png`, { type: 'image/png' })
+        stopWebcam()
+        handleScanFile(file)
+      }
+    }, 'image/png', 0.95)
+  }
+
+  // ---- Handle file selection → run OCR ----
+  const handleScanFile = async (file: File) => {
+    setScanning(true)
+    setScanLines([])
+    setOfflineFallback(false)
+    try {
+      let result: ScanResult
+      let usedOfflineFallback = false
+      if (scanMode === 'auto' && typeof navigator !== 'undefined' && navigator.onLine) {
+        // Try Vision AI first, fall back to offline on failure
+        try {
+          result = await scanImageOnline(file)
+          if (result.noApiKey) {
+            usedOfflineFallback = true
+          }
+        } catch (e: any) {
+          usedOfflineFallback = true
+          const noApiKey = (e as any)?.noApiKey === true
+          toast({
+            title: noApiKey
+              ? 'No Vision AI API key — using offline OCR'
+              : 'Vision AI failed, using offline OCR',
+            description: noApiKey
+              ? 'Add GEMINI_API_KEY in .env.local / Vercel for 99% AI accuracy on wholesale bills.'
+              : 'Could not reach the Vision AI service. Falling back to Tesseract offline scan.',
+          })
+          result = await scanImageOffline(file)
+        }
+      } else {
+        usedOfflineFallback = true
+        result = await scanImageOffline(file)
+      }
+      setOfflineFallback(usedOfflineFallback)
+
+      if (!result.items || result.items.length === 0) {
+        toast({
+          title: 'No items detected',
+          description: 'Could not extract any line items from the image. Try a clearer photo or manual entry.',
+          variant: 'destructive',
+        })
+        setScanning(false)
+        return
+      }
+
+      // Build editable scan lines with product matching
+      const lines = buildScanLines(result, products ?? [])
+      setScanLines(lines)
+      setScanHeader({
+        supplier: result.supplier_name || '',
+        invoiceNo: result.invoice_no || '',
+        date: result.invoice_date || '',
+      })
+      toast({
+        title: 'Scan complete',
+        description: `${lines.length} item(s) detected. Review and edit before loading.`,
+      })
+    } catch (e) {
+      toast({
+        title: 'Scan failed',
+        description: String(e),
+        variant: 'destructive',
+      })
+    } finally {
+      setScanning(false)
+    }
+  }
+
+  // ---- Update a scan line field ----
+  const updateScanLine = (uid: string, patch: Partial<ScanLine>) => {
+    setScanLines((prev) =>
+      prev.map((l) => (l.uid === uid ? { ...l, ...patch } : l))
+    )
+  }
+
+  // ---- Override the product match for a scan line ----
+  const overrideScanMatch = (uid: string, productId: string) => {
+    if (!productId) {
+      // Switch to NEW
+      updateScanLine(uid, {
+        match: { product: null, isNew: true, confidence: 'low' },
+      })
+      return
+    }
+    const prod = (products ?? []).find((p) => String(p.id) === productId)
+    if (prod) {
+      updateScanLine(uid, {
+        match: { product: prod, isNew: false, confidence: 'high' },
+        purchase_rate: getPurchaseRatePerOuterUnit(prod),
+        gst_percent: prod.gst_percent,
+      })
+    }
+  }
+
+  // ---- Remove a scan line ----
+  const removeScanLine = (uid: string) => {
+    setScanLines((prev) => prev.filter((l) => l.uid !== uid))
+  }
+
+  // ---- Add a blank scan line (manual add in the preview) ----
+  const addBlankScanLine = () => {
+    setScanLines((prev) => [
+      ...prev,
+      {
+        uid: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        article_code: '',
+        raw_name: '',
+        hsn_code: '',
+        quantity: 1,
+        unit: 'Bag',
+        purchase_rate: 0,
+        mrp: 0,
+        gst_percent: 0,
+        match: { product: null, isNew: true, confidence: 'low' },
+        newCompanyName: '',
+        newOuterUnit: 'Bag',
+        newConversionFactor: 1,
+        newSellingRate: 0,
+      },
+    ])
+  }
+
+  // ---- Confirm & Load into Purchase ----
+  // Sequentially creates NEW products (await nextSku + create one at a time
+  // so each gets a unique sequential SKU), then populates the PurchaseEntry cart.
+  const confirmAndLoad = async () => {
+    if (scanLines.length === 0) return
+    setConfirming(true)
+    try {
+      const newCartLines: PurchaseCartLine[] = []
+
+      // ---- Sequential loop: create NEW products one at a time ----
+      // We use `for...of` (NOT Promise.all) because nextSku() reads the max
+      // existing SKU + 1 — parallel calls would all read the same max and
+      // produce duplicate SKUs.
+      for (const line of scanLines) {
+        let product: Product
+
+        if (line.match.isNew || !line.match.product) {
+          // ---- Create a new product ----
+          const sku = await ProductService.nextSku()
+          const isLoose = /kg|gm/i.test(line.newOuterUnit)
+          const baseUnit = isLoose ? line.newOuterUnit : 'Pcs'
+          const outerUnit = isLoose ? baseUnit : (line.newOuterUnit || 'Bag')
+          const cf = isLoose ? 1 : (Number(line.newConversionFactor) || 1)
+          const purchaseRatePerOuterUnit = Number(line.purchase_rate) || 0
+          const sellingRatePerPiece = Number(line.newSellingRate) || 0
+
+          const newId = await ProductService.create({
+            sku,
+            company_name: line.newCompanyName || 'Unknown',
+            name: line.raw_name || `Product ${sku}`,
+            category: '',
+            hsn_code: line.hsn_code || '',
+            base_unit: baseUnit,
+            outer_unit: outerUnit,
+            conversion_factor: cf,
+            pack_size: '',
+            is_loose: isLoose,
+            purchase_rate_per_outer_unit: purchaseRatePerOuterUnit,
+            purchase_rate_per_piece: cf > 0 ? purchaseRatePerOuterUnit / cf : 0,
+            selling_rate_per_piece: sellingRatePerPiece,
+            selling_rate_per_outer_unit: sellingRatePerPiece * cf,
+            gst_percent: Number(line.gst_percent) || 0,
+            opening_stock_pcs: 0,
+          })
+          // Fetch the newly created product so we have the full object
+          product = (products ?? []).find((p) => String(p.id) === String(newId)) ?? {
+            id: newId,
+            sku,
+            company_name: line.newCompanyName || 'Unknown',
+            name: line.raw_name || `Product ${sku}`,
+            hsn_code: line.hsn_code || '',
+            base_unit: baseUnit,
+            outer_unit: outerUnit,
+            conversion_factor: cf,
+            is_loose: isLoose,
+            purchase_rate_per_outer_unit: purchaseRatePerOuterUnit,
+            purchase_rate_per_piece: cf > 0 ? purchaseRatePerOuterUnit / cf : 0,
+            selling_rate_per_piece: sellingRatePerPiece,
+            selling_rate_per_outer_unit: sellingRatePerPiece * cf,
+            purchase_rate: purchaseRatePerOuterUnit,
+            sales_rate: sellingRatePerPiece * cf,
+            purchase_rate_per_pcs: cf > 0 ? purchaseRatePerOuterUnit / cf : 0,
+            sales_rate_per_pcs: sellingRatePerPiece,
+            gst_percent: Number(line.gst_percent) || 0,
+            opening_stock_pcs: 0,
+            created_at: new Date().toISOString(),
+            isSynced: false,
+            synced_at: null,
+          }
+        } else {
+          product = line.match.product
+        }
+
+        // ---- Build the cart line ----
+        const isLoose = Boolean(product.is_loose)
+        const bagQty = isLoose ? 0 : (Number(line.quantity) || 1)
+        const pcsQty = isLoose ? (Number(line.quantity) || 0) : 0
+        newCartLines.push({
+          uid: Date.now().toString(36) + Math.random().toString(36).slice(2, 6) + newCartLines.length,
+          product,
+          bagQty,
+          pcsQty,
+          purchaseRate: Number(line.purchase_rate) || getPurchaseRatePerOuterUnit(product),
+          gstPercent: Number(line.gst_percent) || product.gst_percent,
+          mfgDate: '',
+          expiryDate: '',
+        })
+      }
+
+      // ---- Populate the PurchaseEntry cart + header ----
+      setCart(newCartLines)
+      if (scanHeader.supplier) setSupplierName(scanHeader.supplier)
+      if (scanHeader.invoiceNo) setBillNo(scanHeader.invoiceNo)
+      if (scanHeader.date) setDate(scanHeader.date)
+
+      toast({
+        title: 'Items loaded into Purchase',
+        description: `${newCartLines.length} item(s) loaded. Review the cart and click Save Purchase Invoice.`,
+      })
+      setScanOpen(false)
+      setScanLines([])
+      setScanHeader({ supplier: '', invoiceNo: '', date: '' })
+    } catch (e) {
+      toast({
+        title: 'Load failed',
+        description: String(e),
+        variant: 'destructive',
+      })
+    } finally {
+      setConfirming(false)
+    }
+  }
+
+  // ---- Close scan modal + reset ----
+  const closeScanModal = () => {
+    stopWebcam()
+    setScanOpen(false)
+    setScanLines([])
+    setScanHeader({ supplier: '', invoiceNo: '', date: '' })
+    setOfflineFallback(false)
   }
 
   // ---- Save: validates header + cart, then calls createBatch ----
@@ -484,6 +822,11 @@ export function PurchaseEntry() {
       <PageHeader
         title="Purchase Entry"
         description="Record multi-item vendor invoices (lorry loads). Shared invoice header + per-item cart."
+        actions={
+          <Button onClick={() => setScanOpen(true)}>
+            <ScanIcon className="mr-1.5 h-4 w-4" /> Scan Bill / Rate List
+          </Button>
+        }
       />
 
       {/* ---------- Master: shared invoice header ---------- */}
@@ -1078,6 +1421,369 @@ export function PurchaseEntry() {
           </div>
         </div>
       )}
+
+      {/* ---- Scan Bill / Rate List Modal ---- */}
+      <Dialog open={scanOpen} onOpenChange={(o) => { if (!o) closeScanModal() }}>
+        <DialogContent className="max-w-5xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ScanIcon className="h-5 w-5" /> Scan Bill / Rate List
+            </DialogTitle>
+          </DialogHeader>
+
+          {/* ---- Scan controls ---- */}
+          <div className="flex flex-wrap items-center gap-3 rounded-md border border-border bg-muted/30 p-3">
+            {/* Mode toggle */}
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Mode:</span>
+              <Select value={scanMode} onValueChange={(v) => setScanMode(v as 'auto' | 'offline')}>
+                <SelectTrigger className="h-8 w-44 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">Auto (Vision AI → Offline)</SelectItem>
+                  <SelectItem value="offline">Offline Fast Scan</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            {/* File upload (hidden input + trigger buttons) */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0]
+                if (file) handleScanFile(file)
+                e.target.value = '' // reset so same file can be re-selected
+              }}
+            />
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={scanning || webcamActive}
+            >
+              {scanning ? (
+                <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+              ) : (
+                <Camera className="mr-1 h-4 w-4" />
+              )}
+              {scanning ? 'Scanning…' : 'Capture / Upload Image'}
+            </Button>
+
+            {/* Live Webcam button */}
+            {!webcamActive ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={startWebcam}
+                disabled={scanning}
+                title="Open live camera feed to capture a snapshot"
+              >
+                <Video className="mr-1 h-4 w-4" /> Live Webcam
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={stopWebcam}
+                title="Stop the camera feed"
+              >
+                <VideoOff className="mr-1 h-4 w-4" /> Stop Webcam
+              </Button>
+            )}
+
+            {/* ---- Live webcam preview + capture ---- */}
+            {webcamActive && (
+              <div className="mt-2 w-full rounded-md border border-border bg-black p-2">
+                <video
+                  ref={webcamVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="mx-auto max-h-64 w-full rounded"
+                />
+                <div className="mt-2 flex justify-center">
+                  <Button
+                    size="sm"
+                    onClick={captureSnapshot}
+                    disabled={scanning}
+                  >
+                    {scanning ? (
+                      <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+                    ) : (
+                      <Camera className="mr-1 h-4 w-4" />
+                    )}
+                    {scanning ? 'Scanning…' : 'Capture Snapshot'}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {/* Hidden canvas for snapshot capture */}
+            <canvas ref={webcamCanvasRef} className="hidden" />
+
+            {/* Quick stats */}
+            {scanLines.length > 0 && (
+              <div className="ml-auto flex items-center gap-3 text-xs">
+                <span className="text-muted-foreground">
+                  Matched:{' '}
+                  <strong className="text-emerald-600">
+                    {scanLines.filter((l) => !l.match.isNew).length}
+                  </strong>
+                </span>
+                <span className="text-muted-foreground">
+                  New:{' '}
+                  <strong className="text-amber-600">
+                    {scanLines.filter((l) => l.match.isNew).length}
+                  </strong>
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* ---- Offline fallback banner ---- */}
+          {offlineFallback && (
+            <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <div>
+                <strong>Offline OCR mode used</strong> — for 11-column wholesale bills like
+                METRO Cash &amp; Carry, add <code className="rounded bg-amber-100 px-1 font-mono">GEMINI_API_KEY</code> in{' '}
+                <code className="rounded bg-amber-100 px-1 font-mono">.env.local</code> / Vercel
+                for 99% AI accuracy. Offline Tesseract works best on simple rate lists and
+                high-contrast printed bills.
+              </div>
+            </div>
+          )}
+
+          {/* ---- Editable preview table ---- */}
+          {scanLines.length === 0 ? (
+            <div className="rounded-md border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
+              {scanning ? (
+                <div className="flex flex-col items-center gap-2">
+                  <Loader2 className="h-8 w-8 animate-spin text-primary" />
+                  <span>Running OCR… this may take 5–15 seconds.</span>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center gap-2">
+                  <ScanIcon className="h-8 w-8 opacity-40" />
+                  <span>Scan a vendor invoice or rate-list photo to auto-extract line items.</span>
+                  <span className="text-xs">Supported: JPG, PNG, WEBP. Camera capture works on mobile.</span>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Header fields from scan */}
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <Label className="mb-1 block text-xs">Supplier (from scan)</Label>
+                  <Input
+                    value={scanHeader.supplier}
+                    onChange={(e) => setScanHeader({ ...scanHeader, supplier: e.target.value })}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div>
+                  <Label className="mb-1 block text-xs">Invoice No (from scan)</Label>
+                  <Input
+                    value={scanHeader.invoiceNo}
+                    onChange={(e) => setScanHeader({ ...scanHeader, invoiceNo: e.target.value })}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div>
+                  <Label className="mb-1 block text-xs">Date (from scan)</Label>
+                  <Input
+                    type="date"
+                    value={scanHeader.date}
+                    onChange={(e) => setScanHeader({ ...scanHeader, date: e.target.value })}
+                    className="h-8 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="scrollbar-thin max-h-[50vh] overflow-auto rounded-md border border-border">
+                <Table>
+                  <TableHeader className="sticky top-0 bg-card">
+                    <TableRow>
+                      <TableHead className="text-xs">Status</TableHead>
+                      <TableHead className="text-xs">Product Name / Match</TableHead>
+                      <TableHead className="text-right text-xs">Qty</TableHead>
+                      <TableHead className="text-right text-xs">Rate</TableHead>
+                      <TableHead className="text-right text-xs">GST%</TableHead>
+                      <TableHead className="text-xs">New: Company / Unit / CF / Sell</TableHead>
+                      <TableHead></TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {scanLines.map((line) => (
+                      <TableRow key={line.uid} className={line.match.isNew ? 'bg-amber-50/40' : ''}>
+                        {/* Status badge */}
+                        <TableCell>
+                          {line.match.isNew ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-700">
+                              <PlusCircle className="h-3 w-3" /> NEW
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                              <CheckCircle2 className="h-3 w-3" /> MATCHED
+                            </span>
+                          )}
+                        </TableCell>
+
+                        {/* Product name / match selector */}
+                        <TableCell>
+                          <Input
+                            value={line.raw_name}
+                            onChange={(e) => updateScanLine(line.uid, { raw_name: e.target.value })}
+                            className="mb-1 h-7 text-xs"
+                            placeholder="Product name"
+                          />
+                          {/* Article code / HSN display */}
+                          {(line.article_code || line.hsn_code) && (
+                            <div className="mb-1 font-mono text-[10px] text-muted-foreground">
+                              {line.article_code && <span>EAN: {line.article_code}</span>}
+                              {line.article_code && line.hsn_code && <span> · </span>}
+                              {line.hsn_code && <span>HSN: {line.hsn_code}</span>}
+                              {line.purchase_rate > 0 && (
+                                <span> · Rate/Unit: {formatINR(line.purchase_rate)}</span>
+                              )}
+                            </div>
+                          )}
+                          {/* Match override dropdown */}
+                          <Select
+                            value={line.match.product ? String(line.match.product.id) : ''}
+                            onValueChange={(v) => overrideScanMatch(line.uid, v)}
+                          >
+                            <SelectTrigger className="h-7 text-[10px]">
+                              <SelectValue placeholder="Override match…" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="">— New Product —</SelectItem>
+                              {(products ?? []).map((p) => (
+                                <SelectItem key={p.id} value={String(p.id)}>
+                                  {p.sku} · {p.name}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </TableCell>
+
+                        {/* Qty */}
+                        <TableCell className="text-right">
+                          <Input
+                            type="number"
+                            min={0}
+                            value={line.quantity}
+                            onChange={(e) => updateScanLine(line.uid, { quantity: Number(e.target.value) })}
+                            className="h-7 w-16 text-right text-xs"
+                          />
+                        </TableCell>
+
+                        {/* Rate */}
+                        <TableCell className="text-right">
+                          <Input
+                            type="number"
+                            step="0.01"
+                            min={0}
+                            value={line.purchase_rate}
+                            onChange={(e) => updateScanLine(line.uid, { purchase_rate: Number(e.target.value) })}
+                            className="h-7 w-20 text-right text-xs"
+                          />
+                        </TableCell>
+
+                        {/* GST */}
+                        <TableCell className="text-right">
+                          <Input
+                            type="number"
+                            min={0}
+                            value={line.gst_percent}
+                            onChange={(e) => updateScanLine(line.uid, { gst_percent: Number(e.target.value) })}
+                            className="h-7 w-14 text-right text-xs"
+                          />
+                        </TableCell>
+
+                        {/* New product fields (only visible for NEW items) */}
+                        <TableCell>
+                          {line.match.isNew && (
+                            <div className="flex items-center gap-1">
+                              <Input
+                                value={line.newCompanyName}
+                                onChange={(e) => updateScanLine(line.uid, { newCompanyName: e.target.value })}
+                                className="h-7 w-20 text-[10px]"
+                                placeholder="Company"
+                              />
+                              <Input
+                                value={line.newOuterUnit}
+                                onChange={(e) => updateScanLine(line.uid, { newOuterUnit: e.target.value })}
+                                className="h-7 w-14 text-[10px]"
+                                placeholder="Unit"
+                              />
+                              <Input
+                                type="number"
+                                min={1}
+                                value={line.newConversionFactor}
+                                onChange={(e) => updateScanLine(line.uid, { newConversionFactor: Number(e.target.value) })}
+                                className="h-7 w-12 text-[10px]"
+                                placeholder="CF"
+                              />
+                              <Input
+                                type="number"
+                                step="0.01"
+                                min={0}
+                                value={line.newSellingRate}
+                                onChange={(e) => updateScanLine(line.uid, { newSellingRate: Number(e.target.value) })}
+                                className="h-7 w-16 text-[10px]"
+                                placeholder="Sell"
+                              />
+                            </div>
+                          )}
+                        </TableCell>
+
+                        {/* Delete */}
+                        <TableCell>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-destructive"
+                            onClick={() => removeScanLine(line.uid)}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+
+              {/* Add blank line + confirm */}
+              <div className="flex items-center justify-between gap-2 pt-2">
+                <Button variant="outline" size="sm" onClick={addBlankScanLine}>
+                  <Plus className="mr-1 h-3.5 w-3.5" /> Add Line
+                </Button>
+                <div className="flex gap-2">
+                  <Button variant="outline" onClick={closeScanModal}>
+                    Cancel
+                  </Button>
+                  <Button onClick={confirmAndLoad} disabled={confirming || scanLines.length === 0}>
+                    {confirming ? (
+                      <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="mr-1 h-4 w-4" />
+                    )}
+                    {confirming ? 'Creating products…' : 'Confirm & Load into Purchase'}
+                  </Button>
+                </div>
+              </div>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

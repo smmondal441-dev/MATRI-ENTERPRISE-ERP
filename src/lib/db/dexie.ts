@@ -206,6 +206,10 @@ export interface DistributorSettings {
   state: string
   // v6 — Bank details shown on the printed memo/invoice footer
   bank_details?: string
+  // Print format: 'half-a4' | 'a4' | 'thermal-80mm' — drives the @page size
+  // and layout used by the iframe print utility. Optional so existing rows
+  // default to 'half-a4' (handled by the UI).
+  print_format?: string
 
   // v5 — Hybrid sync (settings only syncs when edited)
   isSynced?: boolean

@@ -210,6 +210,7 @@ model DistributorSetting {
   invoicePrefix   String   @map("invoice_prefix")
   state           String
   bankDetails     String?  @map("bank_details")
+  printFormat     String?  @map("print_format")
   syncedAt        DateTime? @map("synced_at")
   @@map("distributor_settings")
 }

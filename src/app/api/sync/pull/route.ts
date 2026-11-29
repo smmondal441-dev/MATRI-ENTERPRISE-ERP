@@ -604,6 +604,7 @@ export async function GET() {
     invoice_prefix: safeStr(pick(d, 'invoicePrefix', 'invoice_prefix', 'INV'), 'INV'),
     state: safeStr(pick(d, 'state', 'state', '')),
     bank_details: safeStrNull(pick(d, 'bankDetails', 'bank_details', null)) ?? undefined,
+    print_format: safeStrNull(pick(d, 'printFormat', 'print_format', null)) ?? undefined,
     isSynced: true,
     synced_at: safeISONullable(pick(d, 'syncedAt', 'synced_at', null)),
   })

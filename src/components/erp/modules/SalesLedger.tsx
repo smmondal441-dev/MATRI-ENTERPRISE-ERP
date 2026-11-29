@@ -53,6 +53,13 @@ import { PrintableDSR } from '@/components/erp/PrintableDSR'
 import { SaleEditDialog } from '@/components/erp/modules/SaleEditDialog'
 import { PrintableInvoice } from '@/components/erp/modules/SalesBill'
 import {
+  buildInvoiceHtml,
+  buildPrintCss,
+  printInvoiceInIframe,
+  type PrintFormat,
+} from '@/lib/print/printUtils'
+import { downloadInvoicePdf } from '@/lib/print/downloadPdf'
+import {
   BookOpen,
   Search,
   Trash2,
@@ -64,6 +71,7 @@ import {
   Pencil,
   WandSparkles,
   RefreshCw,
+  FileDown,
 } from 'lucide-react'
 import type { Sale, SaleItem, Product } from '@/lib/db/dexie'
 
@@ -294,6 +302,33 @@ export function SalesLedger() {
         variant: 'destructive',
       })
     }
+  }
+
+  // ---- Direct iframe print (fast, no modal) ----
+  const quickPrint = async (s: Sale) => {
+    const detail = await SaleService.get(s.id!)
+    if (!detail) return
+    const format: PrintFormat = (settings?.print_format as PrintFormat) || 'half-a4'
+    const customer = (customers ?? []).find(
+      (c) => String(c.id) === String(s.customer_id)
+    )
+    const html = buildInvoiceHtml(detail.sale, detail.items as any, customer, format)
+    const css = buildPrintCss(format)
+    printInvoiceInIframe(html, css)
+  }
+
+  // ---- Download PDF (opens print dialog with pre-filled filename) ----
+  const downloadPdf = async (s: Sale) => {
+    const detail = await SaleService.get(s.id!)
+    if (!detail) return
+    const format: PrintFormat = (settings?.print_format as PrintFormat) || 'half-a4'
+    const customer = (customers ?? []).find(
+      (c) => String(c.id) === String(s.customer_id)
+    )
+    const html = buildInvoiceHtml(detail.sale, detail.items as any, customer, format)
+    const css = buildPrintCss(format)
+    const partyName = customer?.name ?? s.customer_name
+    downloadInvoicePdf(html, css, `${s.invoice_no}_${partyName}`)
   }
 
   // Upgrade 2 — open the Edit dialog for a sale
@@ -662,18 +697,31 @@ export function SalesLedger() {
                           >
                             <Eye className="h-3.5 w-3.5" />
                           </Button>
-                          {/* Print / PDF — opens the single-invoice print modal */}
+                          {/* Print — opens the single-invoice print modal */}
                           <Button
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7"
                             onClick={(e) => {
                               e.stopPropagation()
-                              printInvoice(s)
+                              quickPrint(s)
                             }}
-                            title="Print / Save as PDF"
+                            title="Print"
                           >
                             <Printer className="h-3.5 w-3.5" />
+                          </Button>
+                          {/* Download PDF — opens print dialog with pre-filled filename */}
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              downloadPdf(s)
+                            }}
+                            title="Download PDF"
+                          >
+                            <FileDown className="h-3.5 w-3.5" />
                           </Button>
                           {/* Upgrade 2 — Edit action: opens SaleEditDialog */}
                           <Button

@@ -223,6 +223,7 @@ const EXPECTED_SCHEMA = {
     { name: 'invoice_prefix', sqlType: 'TEXT', nullable: false },
     { name: 'state', sqlType: 'TEXT', nullable: false },
     { name: 'bank_details', sqlType: 'TEXT', nullable: true },
+    { name: 'print_format', sqlType: 'TEXT', nullable: true },
     { name: 'synced_at', sqlType: 'TEXT', nullable: true },
   ],
   damages: [
