@@ -11,7 +11,7 @@ import {
   todayISO,
   sortByDateDesc,
 } from '@/lib/utils/format'
-import { PageHeader, EmptyState } from '@/components/erp/EmptyState'
+import { PageHeader, EmptyState, TableSkeleton, SmartEmptyState } from '@/components/erp/EmptyState'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -121,8 +121,8 @@ export function SalesLedger() {
   const fromDateRef = useRef<HTMLInputElement>(null)
   const toDateRef = useRef<HTMLInputElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
-  // Month filter (default: current month). "all" = All Months.
-  const [monthFilter, setMonthFilter] = useState<string>(currentMonthKey())
+  // Month filter (default: All Months so historical records are always visible on load).
+  const [monthFilter, setMonthFilter] = useState<string>('all')
   // Company / Brand filter
   const [companyFilter, setCompanyFilter] = useState<string>('all')
   const [viewSale, setViewSale] = useState<{ sale: Sale; items: SaleItem[] } | null>(null)
@@ -662,11 +662,23 @@ export function SalesLedger() {
 
       <Card>
         <CardContent className="p-4">
-          {filtered.length === 0 ? (
-            <EmptyState
-              title="No sales found"
-              description="Try adjusting filters or record a sale from the POS module."
+          {sales === undefined ? (
+            <TableSkeleton rows={6} cols={10} />
+          ) : filtered.length === 0 ? (
+            <SmartEmptyState
+              totalUnfilteredCount={(sales ?? []).length}
+              filteredCount={0}
+              isLoading={sales === undefined}
               icon={<BookOpen className="h-6 w-6" />}
+              entityName="invoices"
+              onReset={() => {
+                setMonthFilter('all')
+                setMode('All')
+                setCompanyFilter('all')
+                setSearch('')
+                setFromDate('')
+                setToDate('')
+              }}
             />
           ) : (
             <div className="scrollbar-thin overflow-x-auto rounded-md border border-border">

@@ -21,7 +21,7 @@ import {
   sortByDateDesc,
 } from '@/lib/utils/format'
 import type { Customer, Collection } from '@/lib/db/dexie'
-import { PageHeader, EmptyState } from '@/components/erp/EmptyState'
+import { PageHeader, EmptyState, TableSkeleton, SmartEmptyState } from '@/components/erp/EmptyState'
 import { Combobox } from '@/components/erp/Combobox'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -493,11 +493,16 @@ export function Collections() {
             </div>
           </CardHeader>
           <CardContent>
-            {filteredDues.length === 0 ? (
-              <EmptyState
-                title="No customers"
-                description="Add customers in Customer Master first."
+            {dues === undefined ? (
+              <TableSkeleton rows={6} cols={7} />
+            ) : filteredDues.length === 0 ? (
+              <SmartEmptyState
+                totalUnfilteredCount={(dues ?? []).length}
+                filteredCount={0}
+                isLoading={dues === undefined}
                 icon={<Wallet className="h-6 w-6" />}
+                entityName="customers"
+                onReset={() => setSearch('')}
               />
             ) : (
               <div className="scrollbar-thin max-h-96 overflow-y-auto rounded-md border border-border">
@@ -594,15 +599,16 @@ export function Collections() {
           </div>
         </CardHeader>
         <CardContent>
-          {sortedFilteredCollections.length === 0 ? (
-            <EmptyState
-              title={collectionsSearch.trim() ? 'No matches' : 'No collections yet'}
-              description={
-                collectionsSearch.trim()
-                  ? 'No collections match your search. Try a different keyword.'
-                  : 'Record your first payment receipt above.'
-              }
+          {collections === undefined ? (
+            <TableSkeleton rows={6} cols={7} />
+          ) : sortedFilteredCollections.length === 0 ? (
+            <SmartEmptyState
+              totalUnfilteredCount={(collections ?? []).length}
+              filteredCount={0}
+              isLoading={collections === undefined}
               icon={<Wallet className="h-6 w-6" />}
+              entityName="collections"
+              onReset={() => setCollectionsSearch('')}
             />
           ) : (
             <div className="scrollbar-thin max-h-96 overflow-y-auto rounded-md border border-border">

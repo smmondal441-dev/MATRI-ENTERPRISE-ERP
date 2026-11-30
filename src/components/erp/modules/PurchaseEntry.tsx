@@ -40,7 +40,7 @@ import {
   sortByDateDesc,
 } from '@/lib/utils/format'
 import type { Product } from '@/lib/db/dexie'
-import { PageHeader, EmptyState } from '@/components/erp/EmptyState'
+import { PageHeader, EmptyState, TableSkeleton, SmartEmptyState } from '@/components/erp/EmptyState'
 import { Combobox } from '@/components/erp/Combobox'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -1190,15 +1190,16 @@ export function PurchaseEntry() {
             <Mini label="Grand Total" value={formatINR(purchaseLogTotals.total)} bold />
           </div>
 
-          {filteredPurchases.length === 0 ? (
-            <EmptyState
-              title={hasActivePurchaseFilters ? 'No purchases match the filters' : 'No purchases yet'}
-              description={
-                hasActivePurchaseFilters
-                  ? 'Try clearing the month / date-range / search filters above.'
-                  : 'Record your first supplier invoice above.'
-              }
+          {purchases === undefined ? (
+            <TableSkeleton rows={6} cols={8} />
+          ) : filteredPurchases.length === 0 ? (
+            <SmartEmptyState
+              totalUnfilteredCount={(purchases ?? []).length}
+              filteredCount={0}
+              isLoading={purchases === undefined}
               icon={<Truck className="h-6 w-6" />}
+              entityName="purchases"
+              onReset={() => { setMonthFilter('all'); setPurchaseSearch(''); setFromDate(''); setToDate('') }}
             />
           ) : (
             <div className="scrollbar-thin overflow-x-auto rounded-md border border-border">

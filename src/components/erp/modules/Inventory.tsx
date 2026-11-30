@@ -15,7 +15,7 @@ import {
   todayISO,
   formatDate,
 } from '@/lib/utils/format'
-import { PageHeader, EmptyState } from '@/components/erp/EmptyState'
+import { PageHeader, EmptyState, TableSkeleton, SmartEmptyState } from '@/components/erp/EmptyState'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -469,17 +469,16 @@ export function Inventory() {
             </TabsList>
           </Tabs>
 
-          {filtered.length === 0 ? (
-            <EmptyState
-              title="No inventory matches"
-              description={
-                hasActiveFilters
-                  ? 'No SKUs match the current search + filters. Try clearing filters.'
-                  : tab === 'all'
-                    ? 'Add products and record purchases to see stock here.'
-                    : `No SKUs match the "${tab}" filter.`
-              }
+          {inventory === undefined ? (
+            <TableSkeleton rows={6} cols={10} />
+          ) : filtered.length === 0 ? (
+            <SmartEmptyState
+              totalUnfilteredCount={(inventory ?? []).length}
+              filteredCount={0}
+              isLoading={inventory === undefined}
               icon={<Warehouse className="h-6 w-6" />}
+              entityName="products"
+              onReset={clearFilters}
             />
           ) : (
             <div className="scrollbar-thin overflow-x-auto rounded-md border border-border">

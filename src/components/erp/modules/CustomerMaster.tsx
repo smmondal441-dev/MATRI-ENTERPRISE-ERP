@@ -4,7 +4,7 @@ import { useState, useMemo, useEffect } from 'react'
 import { useCustomers, useSales, useCollections, useSalesReturns, useDues } from '@/lib/hooks/use-erp'
 import { CustomerService, SaleService } from '@/lib/services/repository'
 import { formatINR, formatDate } from '@/lib/utils/format'
-import { PageHeader, EmptyState } from '@/components/erp/EmptyState'
+import { PageHeader, EmptyState, TableSkeleton, SmartEmptyState } from '@/components/erp/EmptyState'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -415,11 +415,16 @@ export function CustomerMaster() {
             </Select>
           </div>
 
-          {filtered.length === 0 ? (
-            <EmptyState
-              title="No customers yet"
-              description="Add your first customer to start billing."
+          {customers === undefined ? (
+            <TableSkeleton rows={6} cols={7} />
+          ) : filtered.length === 0 ? (
+            <SmartEmptyState
+              totalUnfilteredCount={(customers ?? []).length}
+              filteredCount={0}
+              isLoading={customers === undefined}
               icon={<Users className="h-6 w-6" />}
+              entityName="customers"
+              onReset={() => { setSearch(''); setRouteFilter('all') }}
             />
           ) : (
             <div className="scrollbar-thin overflow-x-auto rounded-md border border-border">

@@ -14,7 +14,7 @@ import {
   computeSellingRatePerOuterUnit,
 } from '@/lib/services/repository'
 import { formatINR, formatNumber } from '@/lib/utils/format'
-import { PageHeader, EmptyState } from '@/components/erp/EmptyState'
+import { PageHeader, EmptyState, TableSkeleton, SmartEmptyState } from '@/components/erp/EmptyState'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -379,11 +379,16 @@ export function ProductMaster() {
             />
           </div>
 
-          {filtered.length === 0 ? (
-            <EmptyState
-              title="No products yet"
-              description="Add your first product to start billing and tracking stock."
+          {products === undefined ? (
+            <TableSkeleton rows={6} cols={8} />
+          ) : filtered.length === 0 ? (
+            <SmartEmptyState
+              totalUnfilteredCount={(products ?? []).length}
+              filteredCount={0}
+              isLoading={products === undefined}
               icon={<Package className="h-6 w-6" />}
+              entityName="products"
+              onReset={() => setSearch('')}
             />
           ) : (
             <div className="scrollbar-thin overflow-x-auto rounded-md border border-border">

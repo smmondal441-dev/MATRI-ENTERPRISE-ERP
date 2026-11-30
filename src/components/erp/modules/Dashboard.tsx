@@ -4,7 +4,7 @@ import { useMemo, useState } from 'react'
 import { useSales, usePurchases, useCollections, useDues, useCustomers } from '@/lib/hooks/use-erp'
 import { formatINR, formatNumber, formatDate, todayISO } from '@/lib/utils/format'
 import { StatCard } from '@/components/erp/StatCard'
-import { PageHeader } from '@/components/erp/EmptyState'
+import { PageHeader, CardSkeleton } from '@/components/erp/EmptyState'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
 import { Label } from '@/components/ui/label'
@@ -153,6 +153,10 @@ export function Dashboard({ onNavigate }: Props) {
 
       {/* Top stats */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-5">
+        {sales === undefined ? (
+          <><CardSkeleton /><CardSkeleton /><CardSkeleton /><CardSkeleton /><CardSkeleton /></>
+        ) : (
+        <>
         <StatCard
           label="Today's Sales"
           value={formatINR(stats.totalSalesToday)}
@@ -188,6 +192,8 @@ export function Dashboard({ onNavigate }: Props) {
           variant="danger"
           icon={<AlertTriangle className="h-5 w-5" />}
         />
+        </>
+        )}
       </div>
 
       {/* Charts */}
