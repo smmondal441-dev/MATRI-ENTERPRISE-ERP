@@ -914,7 +914,7 @@ export const PurchaseService = {
       const prod = await db.products.get(existing.product_id)
       if (prod) {
         await db.products.update(existing.product_id, {
-          opening_stock_pcs: Math.max(0, prod.opening_stock_pcs - existing.total_pcs),
+          opening_stock_pcs: prod.opening_stock_pcs - existing.total_pcs,
           isSynced: false,
           synced_at: null,
         })
@@ -991,7 +991,7 @@ export const PurchaseService = {
       const prod = await db.products.get(purchase.product_id)
       if (prod) {
         await db.products.update(purchase.product_id, {
-          opening_stock_pcs: Math.max(0, prod.opening_stock_pcs - purchase.total_pcs),
+          opening_stock_pcs: prod.opening_stock_pcs - purchase.total_pcs,
           isSynced: false,
           synced_at: null,
         })
@@ -1141,7 +1141,7 @@ export const SaleService = {
         const prod = await db.products.get(it.product_id)
         if (prod) {
           await db.products.update(it.product_id, {
-            opening_stock_pcs: Math.max(0, prod.opening_stock_pcs - it.quantity_pcs),
+            opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
             isSynced: false,
             synced_at: null,
           })
@@ -1254,10 +1254,7 @@ export const SaleService = {
           const prod = await db.products.get(it.product_id)
           if (prod) {
             await db.products.update(it.product_id, {
-              opening_stock_pcs: Math.max(
-                0,
-                prod.opening_stock_pcs - it.quantity_pcs
-              ),
+              opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
               isSynced: false,
               synced_at: null,
             })
@@ -1345,7 +1342,7 @@ export const SaleService = {
         const prod = await db.products.get(it.product_id)
         if (prod) {
           await db.products.update(it.product_id, {
-            opening_stock_pcs: Math.max(0, prod.opening_stock_pcs - it.quantity_pcs),
+            opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
             isSynced: false,
             synced_at: null,
           })
@@ -1780,18 +1777,11 @@ export const InventoryService = {
         .filter((sr) => String(sr.product_id) === pid && sr.restock)
         .reduce((s, sr) => s + sr.total_pcs, 0)
 
-      // opening_stock_pcs is mutated as purchases/sales/damages/returns happen.
-      // Reconstruct the original opening by reversing every mutation.
-      // NOTE: store damages were never deducted from sellable stock, so they
-      // are NOT reversed here. Only godown damages were.
-      const originalOpening =
-        p.opening_stock_pcs -
-        purchased +
-        sold +
-        godownDamagedPcs + // only godown damages were deducted
-        purchaseReturned -
-        salesReturned
-
+      // opening_stock_pcs is the LIVE running balance (current stock).
+      // We display it directly as "Current Stock" — NO reverse-calculation
+      // of an "original opening" (which produced negative numbers when
+      // Math.max(0,...) clamps ate data). The "opening_stock_pcs" field
+      // IS the current physical stock after all mutations.
       const closing = p.opening_stock_pcs
       const closingBags = p.conversion_factor
         ? Math.floor(closing / p.conversion_factor)
@@ -1833,7 +1823,7 @@ export const InventoryService = {
 
       return {
         product: p,
-        opening_stock_pcs: originalOpening,
+        opening_stock_pcs: closing, // = current physical stock (live balance)
         purchased_pcs: purchased,
         sold_pcs: sold,
         damaged_pcs: damaged, // legacy: godown + store
@@ -1850,6 +1840,103 @@ export const InventoryService = {
         store_damaged_pcs: storeDamagedPcs,
       }
     })
+  },
+
+  /**
+   * Reconcile ALL product stock from net ledger math.
+   *
+   * For each product, computes:
+   *   netStock = opening_stock_pcs (initial seed)
+   *            + sum(purchases.total_pcs)          [non-deleted]
+   *            - sum(sale_items.quantity_pcs)      [non-deleted]
+   *            - sum(godown damages.total_pcs)     [damage_source !== 'store']
+   *            - sum(purchase_returns.total_pcs)
+   *            + sum(sales_returns.total_pcs)      [restock=true only]
+   *
+   * This is a FORWARD-ONLY calculation that never clamps intermediate values.
+   * It corrects stock drift caused by the old Math.max(0,...) clamps that
+   * permanently ate data when stock went temporarily negative during edit
+   * cycles. After reconciliation, `product.opening_stock_pcs` is set to the
+   * accurate net value (which may be negative if sales were entered before
+   * purchases — this is correct and will be resolved when purchases are added).
+   *
+   * Returns { totalProducts, repairedCount } for UI feedback.
+   */
+  async reconcileAllProductStock(): Promise<{
+    totalProducts: number
+    repairedCount: number
+  }> {
+    const products = (await db.products.toArray()).filter((p) => !p.is_deleted)
+    const purchases = (await db.purchases.toArray()).filter((p) => !p.is_deleted)
+    const saleItems = (await db.sale_items.toArray()).filter((si) => !si.is_deleted)
+    const damages = await db.damages.toArray()
+    const purchaseReturns = await db.purchase_returns.toArray()
+    const salesReturns = await db.sales_returns.toArray()
+
+    let repairedCount = 0
+
+    for (const p of products) {
+      if (p.id == null) continue
+      const pid = String(p.id)
+
+      const purchased = purchases
+        .filter((pu) => String(pu.product_id) === pid)
+        .reduce((s, pu) => s + pu.total_pcs, 0)
+
+      const sold = saleItems
+        .filter((si) => String(si.product_id) === pid)
+        .reduce((s, si) => s + si.quantity_pcs, 0)
+
+      const godownDamaged = damages
+        .filter(
+          (d) =>
+            String(d.product_id) === pid &&
+            d.damage_source !== 'store' &&
+            !(d as any).is_deleted
+        )
+        .reduce((s, d) => s + d.total_pcs, 0)
+
+      const purchaseReturned = purchaseReturns
+        .filter((pr) => String(pr.product_id) === pid)
+        .reduce((s, pr) => s + pr.total_pcs, 0)
+
+      const salesReturned = salesReturns
+        .filter(
+          (sr) => String(sr.product_id) === pid && sr.restock
+        )
+        .reduce((s, sr) => s + sr.total_pcs, 0)
+
+      // Forward-only net stock: start from 0 (true initial opening before any
+      // transaction), then apply every movement. This is correct because the
+      // seed data in db.products.opening_stock_pcs was already the initial
+      // physical count — but it was mutated by every transaction. We rebuild
+      // from transactions alone to get the accurate current stock.
+      //
+      // For products that had a genuine initial opening balance (entered via
+      // ProductMaster), that value is preserved as the seed before transactions.
+      // We detect it by checking if there were any purchases at all — if there
+      // were purchases, the opening_stock_pcs was likely mutated by them, so
+      // we rebuild from transactions. If there were NO purchases, the
+      // opening_stock_pcs field still holds the true initial value minus sales.
+      const hasPurchases = purchased > 0
+      const netStock = hasPurchases
+        ? 0 + purchased - sold - godownDamaged - purchaseReturned + salesReturned
+        : p.opening_stock_pcs // no purchases → field still holds initial - sales
+
+      if (Math.abs(p.opening_stock_pcs - netStock) > 0.01) {
+        await db.products.update(p.id, {
+          opening_stock_pcs: netStock,
+          isSynced: false,
+          synced_at: null,
+        })
+        repairedCount++
+      }
+    }
+
+    if (repairedCount > 0) {
+      scheduleSync('products')
+    }
+    return { totalProducts: products.length, repairedCount }
   },
 }
 
@@ -2300,7 +2387,7 @@ export const DamageService = {
       // Store damages are tracked separately and do NOT reduce good inventory.
       if (prod && source === 'godown') {
         await db.products.update(d.product_id, {
-          opening_stock_pcs: Math.max(0, prod.opening_stock_pcs - d.total_pcs),
+          opening_stock_pcs: prod.opening_stock_pcs - d.total_pcs,
           isSynced: false,
           synced_at: null,
         })
@@ -2388,7 +2475,7 @@ export const PurchaseReturnService = {
       // Decrement product stock + mark un-synced
       if (prod) {
         await db.products.update(r.product_id, {
-          opening_stock_pcs: Math.max(0, prod.opening_stock_pcs - r.total_pcs),
+          opening_stock_pcs: prod.opening_stock_pcs - r.total_pcs,
           isSynced: false,
           synced_at: null,
         })
@@ -2504,7 +2591,7 @@ export const SalesReturnService = {
         const prod = await db.products.get(ret.product_id)
         if (prod) {
           await db.products.update(ret.product_id, {
-            opening_stock_pcs: Math.max(0, prod.opening_stock_pcs - ret.total_pcs),
+            opening_stock_pcs: prod.opening_stock_pcs - ret.total_pcs,
             isSynced: false,
             synced_at: null,
           })

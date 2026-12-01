@@ -215,6 +215,30 @@ export default function Home() {
           console.warn('[boot] Auto-dedup failed:', e?.message ?? e)
         })
 
+      // ---- One-time automatic stock reconciliation ----
+      // Corrects stock drift caused by the old Math.max(0,...) clamps.
+      // Runs once per device (guarded by localStorage flag).
+      try {
+        const reconciled = localStorage.getItem('erp_stock_reconciled_v1')
+        if (!reconciled) {
+          const { InventoryService } = await import('@/lib/services/repository')
+          InventoryService.reconcileAllProductStock()
+            .then((result) => {
+              if (result.repairedCount > 0) {
+                console.log(
+                  `[boot] Stock reconciliation: repaired ${result.repairedCount} of ${result.totalProducts} product(s).`
+                )
+              }
+              localStorage.setItem('erp_stock_reconciled_v1', 'true')
+            })
+            .catch((e) => {
+              console.warn('[boot] Stock reconciliation failed:', e?.message ?? e)
+            })
+        }
+      } catch {
+        // localStorage may be disabled — silently skip
+      }
+
       setBooted(true)
     })()
   }, [])

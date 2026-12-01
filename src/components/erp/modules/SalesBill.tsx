@@ -56,6 +56,7 @@ import {
   RotateCcw,
   X,
   FileDown,
+  AlertTriangle,
 } from 'lucide-react'
 import type { Product, Sale, Customer } from '@/lib/db/dexie'
 
@@ -450,6 +451,11 @@ export function SalesBill() {
                       {computedItems.map((item, idx) => {
                         const line = cart[idx]
                         const profitPerPcs = item.rate - item.purchase_rate
+                        const availableStock = line.product.opening_stock_pcs || 0
+                        const effectiveQty = line.product.is_loose && line.billingUnit
+                          ? line.qtyPcs // loose: qty already in base units
+                          : line.qtyPcs // packaged: qty is in pcs
+                        const willGoNegative = effectiveQty > availableStock
                         return (
                           <TableRow key={line.uid}>
                             <TableCell>
@@ -457,6 +463,12 @@ export function SalesBill() {
                               <div className="font-mono text-[10px] text-muted-foreground">
                                 {item.product_sku} · HSN {item.hsn_code}
                               </div>
+                              {willGoNegative && (
+                                <div className="mt-0.5 flex items-center gap-1 text-[10px] text-amber-600">
+                                  <AlertTriangle className="h-3 w-3" />
+                                  Low stock: selling {formatNumber(effectiveQty, 0)} pcs against {formatNumber(availableStock, 0)} available — stock will go negative
+                                </div>
+                              )}
                             </TableCell>
                             <TableCell className="text-right">
                               {/* Loose products: qty input + billing-unit dropdown. */}

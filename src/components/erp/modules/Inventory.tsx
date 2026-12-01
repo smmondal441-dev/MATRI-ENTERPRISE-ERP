@@ -53,6 +53,7 @@ import {
   Skull,
   Pencil,
   X,
+  RefreshCw,
 } from 'lucide-react'
 import type { Product } from '@/lib/db/dexie'
 
@@ -315,9 +316,31 @@ export function Inventory() {
         title="Inventory · Real-time Stock Ledger"
         description="Live stock position reconstructed from opening + purchases − sales − damages, with FEFO shelf-life tracking."
         actions={
-          <Button variant="outline" onClick={exportCsv}>
-            <Download className="mr-1 h-4 w-4" /> Export CSV
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              onClick={async () => {
+                try {
+                  const { InventoryService } = await import('@/lib/services/repository')
+                  const result = await InventoryService.reconcileAllProductStock()
+                  toast({
+                    title: result.repairedCount > 0 ? 'Stock recalculated' : 'Stock already accurate',
+                    description: result.repairedCount > 0
+                      ? `Repaired ${result.repairedCount} of ${result.totalProducts} product(s). Queued for sync.`
+                      : `All ${result.totalProducts} product(s) are accurate.`,
+                  })
+                } catch (e) {
+                  toast({ title: 'Recalculate failed', description: String(e), variant: 'destructive' })
+                }
+              }}
+              title="Recompute all product stock from net ledger math (purchases - sales - damages + returns)"
+            >
+              <RefreshCw className="mr-1 h-4 w-4" /> Recalculate Stock
+            </Button>
+            <Button variant="outline" onClick={exportCsv}>
+              <Download className="mr-1 h-4 w-4" /> Export CSV
+            </Button>
+          </div>
         }
       />
 
@@ -489,7 +512,7 @@ export function Inventory() {
                     <TableHead>Product</TableHead>
                     <TableHead>Pack Size</TableHead>
                     <TableHead>Conversion</TableHead>
-                    <TableHead className="text-right">Opening (Pcs)</TableHead>
+                    <TableHead className="text-right">Current Stock (Pcs)</TableHead>
                     <TableHead className="text-right">Purchased (Pcs)</TableHead>
                     <TableHead className="text-right">Sold (Pcs)</TableHead>
                     <TableHead className="text-right">Dmg Godown (Pcs)</TableHead>
@@ -531,7 +554,7 @@ export function Inventory() {
                           {formatNumber(r.product.conversion_factor, 0)}{' '}
                           {r.product.base_unit}
                         </TableCell>
-                        <TableCell className="text-right text-xs">
+                        <TableCell className={`text-right text-xs ${r.opening_stock_pcs < 0 ? 'font-semibold text-red-600' : ''}`}>
                           {formatNumber(r.opening_stock_pcs, 0)}
                         </TableCell>
                         <TableCell className="text-right text-xs text-emerald-600">
@@ -556,7 +579,7 @@ export function Inventory() {
                         <TableCell className="text-right text-xs text-emerald-600">
                           +{formatNumber(r.sales_returned_pcs, 0)}
                         </TableCell>
-                        <TableCell className="text-right text-xs font-semibold">
+                        <TableCell className={`text-right text-xs font-semibold ${r.closing_pcs < 0 ? 'text-red-600' : ''}`}>
                           {formatNumber(r.closing_pcs, 0)}
                         </TableCell>
                         <TableCell className="text-right text-xs">
