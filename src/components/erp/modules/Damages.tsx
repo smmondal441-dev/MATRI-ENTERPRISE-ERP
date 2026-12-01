@@ -38,6 +38,12 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from '@/components/ui/tabs'
 import { useToast } from '@/hooks/use-toast'
 import {
   AlertTriangle,
@@ -46,8 +52,10 @@ import {
   RotateCcw,
   Download,
   Skull,
+  FileBarChart,
 } from 'lucide-react'
 import type { DamageReason, DamageSource, Product, Customer } from '@/lib/db/dexie'
+import { BrandWiseDamageClaim } from '@/components/erp/modules/BrandWiseDamageClaim'
 
 const REASONS: DamageReason[] = ['Broken', 'Expired', 'Leaked', 'Pilferage', 'Quality']
 
@@ -59,7 +67,42 @@ const REASON_BADGE: Record<DamageReason, string> = {
   Quality: 'bg-rose-100 text-rose-700',
 }
 
+// ----------------------------------------------------------------------------
+// Damages — outer wrapper with two tabs:
+//   1. Damage & Adjustment (entry form + log)
+//   2. Brand-Wise Damage Claim (summary report with print/CSV export)
+// ----------------------------------------------------------------------------
 export function Damages() {
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="Damage & Adjustment"
+        description="Record damaged/expired/leaked items, then run brand-wise claim reports for supplier reimbursement."
+      />
+      <Tabs defaultValue="entry">
+        <TabsList className="grid w-full grid-cols-2">
+          <TabsTrigger value="entry">
+            <Skull className="mr-1 h-3.5 w-3.5" /> Damage & Adjustment
+          </TabsTrigger>
+          <TabsTrigger value="brand-claim">
+            <FileBarChart className="mr-1 h-3.5 w-3.5" /> Brand-Wise Damage Claim
+          </TabsTrigger>
+        </TabsList>
+        <TabsContent value="entry" className="mt-4">
+          <DamagesEntryTab />
+        </TabsContent>
+        <TabsContent value="brand-claim" className="mt-4">
+          <BrandWiseDamageClaim />
+        </TabsContent>
+      </Tabs>
+    </div>
+  )
+}
+
+// ----------------------------------------------------------------------------
+// DamagesEntryTab — entry form + log (the original Damages module body)
+// ----------------------------------------------------------------------------
+function DamagesEntryTab() {
   const products = useProducts()
   const damages = useDamages()
   const totals = useDamageTotals()
@@ -242,15 +285,13 @@ export function Damages() {
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        title="Damage & Stock Adjustment"
-        description="Record damaged/expired/leaked items. Stock is auto-deducted and the cost value is logged as an adjustment expense."
-        actions={
-          <Button variant="outline" onClick={exportCsv}>
-            <Download className="mr-1 h-4 w-4" /> Export CSV
-          </Button>
-        }
-      />
+      {/* Summary stats + Export CSV button (moved here from the outer PageHeader
+          which is now provided by the parent Damages wrapper). */}
+      <div className="flex items-center justify-end">
+        <Button variant="outline" size="sm" onClick={exportCsv}>
+          <Download className="mr-1 h-3.5 w-3.5" /> Export CSV
+        </Button>
+      </div>
 
       {/* Summary stats */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">

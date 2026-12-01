@@ -137,6 +137,11 @@ model Sale {
   totalProfit         Float    @map("total_profit")
   totalMarginPercent  Float    @map("total_margin_percent")
   paidAmount          Float    @map("paid_amount")
+  // Universal editable bill — flat ₹ discount applied at the bottom of the
+  // invoice (after GST). Optional so legacy rows (pre-Universal-Bill feature)
+  // read as undefined → UI treats as 0. Backward compatible with all existing
+  // sales.
+  discountAmount      Float    @default(0) @map("discount_amount")
   isDeleted           Boolean  @default(false) @map("is_deleted")
   createdAt           DateTime @map("created_at")
   syncedAt            DateTime? @map("synced_at")
@@ -151,7 +156,13 @@ model SaleItem {
   id                  BigInt   @id @default(autoincrement())
   localId             BigInt   @unique @map("local_id")
   saleLocalId         BigInt   @map("sale_local_id")
-  productId           BigInt   @map("product_id")
+  // Nullable to support Ad-Hoc / Unlisted Product Billing — sale_items that
+  // were added as "+ Custom / Unlisted Item" at POS have NO Product Master
+  // entry, so product_id is genuinely NULL. The SaleService.create / update /
+  // remove / restore methods skip inventory stock mutations cleanly when
+  // product_id is null. Backward compatible: existing rows always carry a
+  // non-null product_id.
+  productId           BigInt?  @map("product_id")
   productName         String   @map("product_name")
   productSku          String   @map("product_sku")
   hsnCode             String   @map("hsn_code")

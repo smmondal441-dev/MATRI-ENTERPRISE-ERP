@@ -548,34 +548,44 @@ export async function GET() {
     total_profit: safeNum(pick(s, 'totalProfit', 'total_profit', 0)),
     total_margin_percent: safeNum(pick(s, 'totalMarginPercent', 'total_margin_percent', 0)),
     paid_amount: safeNum(pick(s, 'paidAmount', 'paid_amount', 0)),
+    // Universal editable bill — optional flat ₹ discount. Old servers may
+    // not have the column yet; default to 0 so Dexie always has a number.
+    discount_amount: safeNum(pick(s, 'discountAmount', 'discount_amount', 0)),
     is_deleted: Boolean(pick(s, 'isDeleted', 'is_deleted', false)),
     created_at: safeISO(pick(s, 'createdAt', 'created_at', null)),
     isSynced: true,
     synced_at: safeISONullable(pick(s, 'syncedAt', 'synced_at', null)),
   })
 
-  const mapSaleItem = (si: any) => ({
-    id: toNum(pick(si, 'localId', 'local_id', 0)),
-    sale_id: toNum(pick(si, 'saleLocalId', 'sale_local_id', 0)),
-    product_id: toNum(pick(si, 'productId', 'product_id', 0)),
-    product_name: safeStr(pick(si, 'productName', 'product_name', '')),
-    product_sku: safeStr(pick(si, 'productSku', 'product_sku', '')),
-    hsn_code: safeStr(pick(si, 'hsnCode', 'hsn_code', '')),
-    quantity_pcs: safeNum(pick(si, 'quantityPcs', 'quantity_pcs', 0)),
-    rate: safeNum(pick(si, 'rate', 'rate', 0)),
-    gst_percent: safeNum(pick(si, 'gstPercent', 'gst_percent', 0)),
-    taxable_amount: safeNum(pick(si, 'taxableAmount', 'taxable_amount', 0)),
-    cgst: safeNum(pick(si, 'cgst', 'cgst', 0)),
-    sgst: safeNum(pick(si, 'sgst', 'sgst', 0)),
-    total: safeNum(pick(si, 'total', 'total', 0)),
-    purchase_rate: safeNum(pick(si, 'purchaseRate', 'purchase_rate', 0)),
-    item_profit: safeNum(pick(si, 'itemProfit', 'item_profit', 0)),
-    item_margin_percent: safeNum(pick(si, 'itemMarginPercent', 'item_margin_percent', 0)),
-    is_deleted: Boolean(pick(si, 'isDeleted', 'is_deleted', false)),
-    created_at: safeISO(pick(si, 'createdAt', 'created_at', null)),
-    isSynced: true,
-    synced_at: safeISONullable(pick(si, 'syncedAt', 'synced_at', null)),
-  })
+  const mapSaleItem = (si: any) => {
+    // product_id is OPTIONAL — Ad-Hoc / Unlisted Product Billing items have
+    // no Product Master entry, so product_id is genuinely NULL on the server.
+    // Map null → undefined so Dexie's optional `product_id?: number` field
+    // matches the SaleService null-skip path cleanly.
+    const rawProductId = pick(si, 'productId', 'product_id', null)
+    return {
+      id: toNum(pick(si, 'localId', 'local_id', 0)),
+      sale_id: toNum(pick(si, 'saleLocalId', 'sale_local_id', 0)),
+      product_id: rawProductId == null ? undefined : toNum(rawProductId),
+      product_name: safeStr(pick(si, 'productName', 'product_name', '')),
+      product_sku: safeStr(pick(si, 'productSku', 'product_sku', '')),
+      hsn_code: safeStr(pick(si, 'hsnCode', 'hsn_code', '')),
+      quantity_pcs: safeNum(pick(si, 'quantityPcs', 'quantity_pcs', 0)),
+      rate: safeNum(pick(si, 'rate', 'rate', 0)),
+      gst_percent: safeNum(pick(si, 'gstPercent', 'gst_percent', 0)),
+      taxable_amount: safeNum(pick(si, 'taxableAmount', 'taxable_amount', 0)),
+      cgst: safeNum(pick(si, 'cgst', 'cgst', 0)),
+      sgst: safeNum(pick(si, 'sgst', 'sgst', 0)),
+      total: safeNum(pick(si, 'total', 'total', 0)),
+      purchase_rate: safeNum(pick(si, 'purchaseRate', 'purchase_rate', 0)),
+      item_profit: safeNum(pick(si, 'itemProfit', 'item_profit', 0)),
+      item_margin_percent: safeNum(pick(si, 'itemMarginPercent', 'item_margin_percent', 0)),
+      is_deleted: Boolean(pick(si, 'isDeleted', 'is_deleted', false)),
+      created_at: safeISO(pick(si, 'createdAt', 'created_at', null)),
+      isSynced: true,
+      synced_at: safeISONullable(pick(si, 'syncedAt', 'synced_at', null)),
+    }
+  }
 
   const mapCollection = (c: any) => ({
     id: toNum(pick(c, 'localId', 'local_id', 0)),

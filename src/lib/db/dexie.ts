@@ -120,7 +120,11 @@ export interface Purchase {
 export interface SaleItem {
   id?: number
   sale_id: number
-  product_id: number
+  // product_id is OPTIONAL to support Ad-Hoc / Unlisted Product Billing
+  // (items added at POS that don't exist in Product Master). When undefined,
+  // SaleService.create / update / remove / restore skip inventory stock
+  // mutations cleanly without errors.
+  product_id?: number
   product_name: string
   product_sku: string
   hsn_code: string
@@ -147,7 +151,10 @@ export interface Sale {
   date: string
   customer_id: number
   customer_name: string
-  payment_mode: 'Cash' | 'Credit'
+  // Universal editable bill — UPI added as a third payment mode so the
+  // operator can record UPI/electronic receipts at POS. Stored as String in
+  // Prisma so no DB migration is needed; only the Dexie type widens.
+  payment_mode: 'Cash' | 'Credit' | 'UPI'
   subtotal: number
   cgst: number
   sgst: number
@@ -155,6 +162,10 @@ export interface Sale {
   total_profit: number
   total_margin_percent: number
   paid_amount: number // for cash sales = total; for credit = 0 (until collection)
+  // Universal editable bill — flat ₹ discount applied at the bottom of the
+  // invoice (after GST). Optional so legacy rows (pre-Universal-Bill feature)
+  // read as undefined → UI treats as 0.
+  discount_amount?: number
   is_deleted?: boolean // Soft Delete
   created_at: string
 

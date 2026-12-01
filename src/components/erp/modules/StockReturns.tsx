@@ -55,8 +55,10 @@ import {
   PackageX,
   PackageCheck,
   AlertTriangle,
+  FileBarChart,
 } from 'lucide-react'
 import type { Product, Customer } from '@/lib/db/dexie'
+import { BrandWiseDamageClaim } from '@/components/erp/modules/BrandWiseDamageClaim'
 
 export function StockReturns() {
   return (
@@ -66,12 +68,15 @@ export function StockReturns() {
         description="Manage returns — both to suppliers (purchase returns) and from customers (sales returns). Stock and ledgers update atomically."
       />
       <Tabs defaultValue="purchase-return">
-        <TabsList className="grid w-full grid-cols-2">
+        <TabsList className="grid w-full grid-cols-3">
           <TabsTrigger value="purchase-return">
             <PackageX className="mr-1 h-3.5 w-3.5" /> Purchase Return (to Supplier)
           </TabsTrigger>
           <TabsTrigger value="sales-return">
             <PackageCheck className="mr-1 h-3.5 w-3.5" /> Sales Return (from Customer)
+          </TabsTrigger>
+          <TabsTrigger value="brand-claim">
+            <FileBarChart className="mr-1 h-3.5 w-3.5" /> Brand-Wise Damage Claim
           </TabsTrigger>
         </TabsList>
         <TabsContent value="purchase-return" className="mt-4">
@@ -79,6 +84,9 @@ export function StockReturns() {
         </TabsContent>
         <TabsContent value="sales-return" className="mt-4">
           <SalesReturnTab />
+        </TabsContent>
+        <TabsContent value="brand-claim" className="mt-4">
+          <BrandWiseDamageClaim />
         </TabsContent>
       </Tabs>
     </div>
@@ -393,9 +401,13 @@ function SalesReturnTab() {
   const [customerId, setCustomerId] = useState('')
   const [invoiceId, setInvoiceId] = useState('')
   // Selected invoice line items for return
+  // productId is now `number | undefined` because sale_items can have a null
+  // product_id (Ad-Hoc / Unlisted items). The return flow skips custom items
+  // (you can't return an unlisted item — there's no Product Master to restock
+  // or claim against), so we filter them out at load time.
   const [returnItems, setReturnItems] = useState<Array<{
     saleItemId: number
-    productId: number
+    productId: number | undefined
     productName: string
     productSku: string
     hsnCode: string
@@ -443,19 +455,23 @@ function SalesReturnTab() {
         returnedByProduct.set(pid, (returnedByProduct.get(pid) ?? 0) + ret.total_pcs)
       }
 
-      // Build return items from the sale's line items
-      const items = detail.items.map((it) => ({
-        saleItemId: it.id!,
-        productId: it.product_id,
-        productName: it.product_name,
-        productSku: it.product_sku,
-        hsnCode: it.hsn_code,
-        soldQty: it.quantity_pcs,
-        alreadyReturned: returnedByProduct.get(String(it.product_id)) ?? 0,
-        invoiceRate: it.rate,
-        gstPercent: it.gst_percent,
-        returnQty: 0,
-      }))
+      // Build return items from the sale's line items.
+      // Skip ad-hoc / unlisted items (no product_id) — they cannot be returned
+      // because there's no Product Master entry to restock or claim against.
+      const items = detail.items
+        .filter((it) => it.product_id != null)
+        .map((it) => ({
+          saleItemId: it.id!,
+          productId: it.product_id,
+          productName: it.product_name,
+          productSku: it.product_sku,
+          hsnCode: it.hsn_code,
+          soldQty: it.quantity_pcs,
+          alreadyReturned: returnedByProduct.get(String(it.product_id)) ?? 0,
+          invoiceRate: it.rate,
+          gstPercent: it.gst_percent,
+          returnQty: 0,
+        }))
       setReturnItems(items)
     } catch (e) {
       toast({ title: 'Failed to load invoice items', description: String(e), variant: 'destructive' })

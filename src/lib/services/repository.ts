@@ -650,6 +650,46 @@ export const CustomerService = {
   },
 
   /**
+   * Universal editable bill — find or create a single "Walk-in Customer"
+   * record. When the operator bills a walk-in / custom party at POS (instead
+   * of selecting a registered customer), we use this sentinel customer row
+   * so the sale's `customer_id` FK is always populated. The actual party name
+   * (typed at POS) is stored on the Sale's `customer_name` field as a
+   * denormalized snapshot — so each walk-in invoice carries its own party
+   * name even though they all share customer_id = <walk-in row id>.
+   *
+   * Idempotent: on first call, creates a Customer with customer_id='WALK-IN',
+   * name='Walk-in Customer', route_area='Walk-in'. On subsequent calls,
+   * returns the existing row.
+   */
+  async findOrCreateWalkIn(): Promise<Customer> {
+    const all = await db.customers.toArray()
+    const existing = all.find(
+      (c) => (c.customer_id ?? '').trim().toUpperCase() === 'WALK-IN'
+    )
+    if (existing) return existing
+    const id = await db.customers.add({
+      customer_id: 'WALK-IN',
+      name: 'Walk-in Customer',
+      route_area: 'Walk-in',
+      phone: '',
+      opening_balance: 0,
+      customer_type: 'Shop',
+      route: 'Walk-in',
+      created_at: new Date().toISOString(),
+      isSynced: false,
+      synced_at: null,
+    })
+    scheduleSync('customers')
+    const created = await db.customers.get(id)
+    if (!created) {
+      // Should never happen — we just inserted it.
+      throw new Error('Failed to create Walk-in Customer')
+    }
+    return created
+  },
+
+  /**
    * Check whether a `customer_id` display code is already taken by any OTHER
    * customer row (including soft-deleted ones, to avoid resurrecting a code
    * that's still referenced by tombstones). Used by the Edit modal to show a
@@ -1045,7 +1085,10 @@ export const PurchaseService = {
 // ----------------------------------------------------------------------------
 
 export interface SaleDraftItem {
-  product_id: number
+  // product_id is OPTIONAL — Ad-Hoc / Unlisted Product Billing items have no
+  // Product Master entry. When null/undefined, SaleService.create / update /
+  // remove / restore skip inventory stock mutations cleanly without errors.
+  product_id: number | null
   product_name: string
   product_sku: string
   hsn_code: string
@@ -1066,13 +1109,23 @@ export interface SaleDraft {
   date: string
   customer_id: number
   customer_name: string
-  payment_mode: 'Cash' | 'Credit'
+  // Universal editable bill — UPI added as a third payment mode.
+  payment_mode: 'Cash' | 'Credit' | 'UPI'
   subtotal: number
   cgst: number
   sgst: number
   total_amount: number
   total_profit: number
   total_margin_percent: number
+  // Universal editable bill — flat ₹ discount applied at the bottom of the
+  // invoice (after GST). Optional so existing callers (which don't pass it)
+  // default to 0 = no discount.
+  discount_amount?: number
+  // Amount received from the customer. Optional — when not provided, the
+  // service defaults to total_amount for Cash mode and 0 for Credit mode.
+  // Allows the operator to record partial cash receipts (e.g. ₹100 received
+  // against a ₹120 bill → ₹20 due).
+  paid_amount?: number
   items: SaleDraftItem[]
 }
 
@@ -1122,7 +1175,18 @@ export const SaleService = {
         total_amount: draft.total_amount,
         total_profit: draft.total_profit,
         total_margin_percent: draft.total_margin_percent,
-        paid_amount: draft.payment_mode === 'Cash' ? draft.total_amount : 0,
+        // Universal editable bill — honor caller-provided paid_amount (so the
+        // operator can record partial cash receipts). Default: total for Cash
+        // mode, 0 for Credit mode (matches pre-Universal-Bill behavior).
+        paid_amount:
+          typeof draft.paid_amount === 'number'
+            ? draft.paid_amount
+            : draft.payment_mode === 'Cash'
+              ? draft.total_amount
+              : 0,
+        // Universal editable bill — flat ₹ discount applied at the bottom of
+        // the invoice. Optional; defaults to 0 when not provided.
+        discount_amount: typeof draft.discount_amount === 'number' ? draft.discount_amount : 0,
         created_at: new Date().toISOString(),
         // v5 — new sale is un-synced
         isSynced: false,
@@ -1132,19 +1196,33 @@ export const SaleService = {
       for (const it of draft.items) {
         await db.sale_items.add({
           ...it,
+          // Force undefined when product_id is null/undefined so Dexie stores
+          // a clean "no product link" marker (matches mapSaleItem pull path
+          // which sets undefined for null server product_ids).
+          product_id: it.product_id ?? undefined,
           sale_id: saleId as number,
           // v5 — each line item is also marked un-synced
           isSynced: false,
           synced_at: null,
         })
-        // Decrement product stock + flag product as un-synced
-        const prod = await db.products.get(it.product_id)
-        if (prod) {
-          await db.products.update(it.product_id, {
-            opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
-            isSynced: false,
-            synced_at: null,
-          })
+        // Decrement product stock + flag product as un-synced.
+        // SKIP for ad-hoc / unlisted items (product_id null/undefined) —
+        // these items have no Product Master row so there's no inventory to
+        // mutate. The sale_item itself is still recorded with its name / rate
+        // / qty so the invoice displays correctly.
+        if (it.product_id != null) {
+          const prod = await db.products.get(it.product_id)
+          if (prod) {
+            await db.products.update(it.product_id, {
+              // Signed arithmetic — NO Math.max(0,...) clamp. Stock is allowed
+              // to go negative temporarily (supports "sell-first, buy-later").
+              // InventoryService.reconcileAllProductStock() corrects drift on
+              // the next boot.
+              opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
+              isSynced: false,
+              synced_at: null,
+            })
+          }
         }
       }
       return saleId as number
@@ -1188,17 +1266,21 @@ export const SaleService = {
           throw new Error(`Sale ${id} not found — cannot edit`)
         }
         // ---- Step 2: restore old stock + collect affected product ids ----
+        // SKIP for ad-hoc / unlisted items (product_id null/undefined) — these
+        // items have no Product Master row so there's no inventory to restore.
         const oldItems = await db.sale_items
           .where('sale_id')
           .equals(saleId)
           .toArray()
         const affectedProductIds = new Set<string>()
         for (const it of oldItems) {
+          if (it.product_id == null) continue
           const pid = String(it.product_id)
           affectedProductIds.add(pid)
           const prod = await db.products.get(it.product_id)
           if (prod) {
             await db.products.update(it.product_id, {
+              // Signed arithmetic — no Math.max(0,...) clamp.
               opening_stock_pcs: prod.opening_stock_pcs + it.quantity_pcs,
               isSynced: false,
               synced_at: null,
@@ -1236,28 +1318,43 @@ export const SaleService = {
           total_amount: draft.total_amount,
           total_profit: draft.total_profit,
           total_margin_percent: draft.total_margin_percent,
+          // Universal editable bill — honor caller-provided paid_amount; default
+          // to total for Cash mode and 0 for Credit mode.
           paid_amount:
-            draft.payment_mode === 'Cash' ? draft.total_amount : 0,
+            typeof draft.paid_amount === 'number'
+              ? draft.paid_amount
+              : draft.payment_mode === 'Cash'
+                ? draft.total_amount
+                : 0,
+          // Universal editable bill — flat ₹ discount.
+          discount_amount: typeof draft.discount_amount === 'number' ? draft.discount_amount : 0,
           // Mark as un-synced so SyncService re-pushes the updated sale.
           isSynced: false,
           synced_at: null,
         })
         // ---- Step 5 + 6: insert new items + apply new stock ----
+        // SKIP stock decrement for ad-hoc / unlisted items (product_id null).
         for (const it of draft.items) {
-          affectedProductIds.add(String(it.product_id))
+          if (it.product_id != null) {
+            affectedProductIds.add(String(it.product_id))
+          }
           await db.sale_items.add({
             ...it,
+            product_id: it.product_id ?? undefined,
             sale_id: saleId,
             isSynced: false,
             synced_at: null,
           })
-          const prod = await db.products.get(it.product_id)
-          if (prod) {
-            await db.products.update(it.product_id, {
-              opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
-              isSynced: false,
-              synced_at: null,
-            })
+          if (it.product_id != null) {
+            const prod = await db.products.get(it.product_id)
+            if (prod) {
+              await db.products.update(it.product_id, {
+                // Signed arithmetic — no Math.max(0,...) clamp.
+                opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
+                isSynced: false,
+                synced_at: null,
+              })
+            }
           }
         }
         // Note: `affectedProductIds` was tracked so that, in a future
@@ -1300,15 +1397,18 @@ export const SaleService = {
     // "leaving" the active ledger, so its qty must go back to inventory).
     // The sale row itself is marked is_deleted=true instead of physically
     // deleted, so it can be restored from the Recycle Bin later.
+    // SKIP stock restore for ad-hoc / unlisted items (product_id null).
     await db.transaction('rw', db.sales, db.sale_items, db.products, async () => {
       const items = await db.sale_items
         .where('sale_id')
         .equals(Number(id))
         .toArray()
       for (const it of items) {
+        if (it.product_id == null) continue
         const prod = await db.products.get(it.product_id)
         if (prod) {
           await db.products.update(it.product_id, {
+            // Signed arithmetic — no Math.max(0,...) clamp.
             opening_stock_pcs: prod.opening_stock_pcs + it.quantity_pcs,
             isSynced: false,
             synced_at: null,
@@ -1333,15 +1433,18 @@ export const SaleService = {
     // RE-APPLY stock decrement for every sale_item (the sale is "returning"
     // to the active ledger, so its qty must come off inventory again).
     // Un-soft-delete the sale + its sale_items.
+    // SKIP stock decrement for ad-hoc / unlisted items (product_id null).
     await db.transaction('rw', db.sales, db.sale_items, db.products, async () => {
       const items = await db.sale_items
         .where('sale_id')
         .equals(Number(id))
         .toArray()
       for (const it of items) {
+        if (it.product_id == null) continue
         const prod = await db.products.get(it.product_id)
         if (prod) {
           await db.products.update(it.product_id, {
+            // Signed arithmetic — no Math.max(0,...) clamp.
             opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
             isSynced: false,
             synced_at: null,
@@ -1438,13 +1541,21 @@ export const SaleService = {
       // duplicates (e.g. Atta 1kg twice at ₹44 — older row removed) AND
       // rate/qty-edited duplicates (e.g. Sooji 500g at ₹26 and ₹27 — the
       // older ₹26 row is soft-deleted, keeping the latest ₹27 row).
-      const byProduct = new Map<number, typeof items>()
+      const byProduct = new Map<string, typeof items>()
       for (const it of items) {
-        const pid = it.product_id
-        let arr = byProduct.get(pid)
+        // Use String(pid) so undefined (ad-hoc / unlisted items) gets its own
+        // bucket instead of colliding with product_id = 0 / NaN. Each custom
+        // line item is treated as its own unique product for dedup purposes —
+        // so two custom "Notebook" lines on the same invoice are NOT merged.
+        // (Ad-hoc items intentionally can repeat; they have no master row to
+        // deduplicate against.)
+        const pidKey = it.product_id == null
+          ? `__custom_${it.id ?? 'x'}__`
+          : String(it.product_id)
+        let arr = byProduct.get(pidKey)
         if (!arr) {
           arr = []
-          byProduct.set(pid, arr)
+          byProduct.set(pidKey, arr)
         }
         arr.push(it)
       }
@@ -1548,6 +1659,14 @@ export const SaleService = {
       let anyItemChanged = false
       let totalProfit = 0
       for (const it of items) {
+        // SKIP ad-hoc / unlisted items (product_id null/undefined) — they have
+        // no Product Master row so their purchase_rate snapshot stays as-is
+        // (typically 0 for items added at POS without a master link). Their
+        // profit is just rate * qty (treated as 100% margin since cost = 0).
+        if (it.product_id == null) {
+          totalProfit += it.item_profit || 0
+          continue
+        }
         const prod = productMap.get(it.product_id)
         if (!prod) {
           // Product deleted — keep the old snapshot, can't recompute.

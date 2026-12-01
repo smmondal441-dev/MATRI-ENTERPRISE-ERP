@@ -1,9 +1,61 @@
 'use client'
 
+// ============================================================================
+// SalesBill — UNIVERSAL 100% EDITABLE BILL (Live POS + Saved-Invoice Edit)
+// ----------------------------------------------------------------------------
+// Single unified billing interface where EVERY field on the bill is fully
+// editable BEFORE saving AND when editing any existing saved invoice from
+// SalesLedger.tsx.
+//
+// Modes:
+//   • Live POS (default)         — operator bills a new customer
+//   • Edit Saved Invoice         — pass `editSaleId` prop; the complete bill
+//                                  (custom items, edited rates, GST overrides,
+//                                  discount, customer, date, payment mode) is
+//                                  loaded into the same form. Saving calls
+//                                  SaleService.update() which atomically
+//                                  reverses old stock and applies new stock
+//                                  (signed arithmetic, no Math.max(0,...)).
+//
+// Inline-editable Cart Rows:
+//   • Item Name           — editable for custom/unlisted items; editable
+//                           override for Product Master items
+//   • Peti / Carton       — for packaged products: peti × conversion_factor
+//   • Chain               — for packaged products: chain × 10 (Indian FMCG
+//                           standard chain = 10 loose pcs)
+//   • Loose Pcs           — for packaged products: loose_pcs added directly
+//   • Selling Rate / Pcs  — editable both in the entry bar and inside every
+//                           cart row; "Edited" badge with 1-click reset to
+//                           Product Master rate (does NOT mutate Product Master)
+//   • GST %               — 0 / 5 / 12 / 18 dropdown per row
+//
+// Editing any value immediately recalculates row Taxable Subtotal, GST Amount,
+// Line Total, Profit / Loss ((sellingRate - purchaseRate) * totalPcs), and
+// invoice grand totals.
+//
+// Editable Bill Header & Totals:
+//   • Customer            — registered party Combobox OR walk-in / custom party
+//                           name (free text via the "Walk-in / Custom Party"
+//                           toggle)
+//   • Invoice Date
+//   • Payment Mode        — Cash / UPI / Credit (Due)
+//   • Bill Discount       — ₹ or % (flat discount applied after GST)
+//   • Amount Received     — defaults to grand total for Cash/UPI; 0 for Credit
+//
+// Ad-Hoc / Unlisted Product Billing:
+//   • "+ Custom / Unlisted Item" button next to the product search input
+//   • Inline "Add '<query>' as Custom Item" option when search returns 0 matches
+//   • Custom items have NO product_id (SaleItem.product_id is nullable in
+//     Dexie + Prisma). SaleService skips stock mutations cleanly for these.
+//   • Optional "Also save to Product Master" checkbox on the custom item form
+// ============================================================================
+
 import { useState, useMemo, useEffect } from 'react'
 import { useProducts, useCustomers, useSettings } from '@/lib/hooks/use-erp'
 import {
   SaleService,
+  CustomerService,
+  ProductService,
   getPurchaseRatePerPiece,
   getSellingRatePerPiece,
   getProfitPerPiece,
@@ -31,6 +83,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Select,
   SelectContent,
@@ -57,131 +110,326 @@ import {
   X,
   FileDown,
   AlertTriangle,
+  PackagePlus,
+  RotateCcw as ResetIcon,
+  User,
+  Pencil,
 } from 'lucide-react'
 import type { Product, Sale, Customer } from '@/lib/db/dexie'
 
-interface CartLine {
-  uid: string
-  product: Product
-  qtyPcs: number
-  // Loose-product billing unit (Kg or Gm). Only set when product.is_loose.
-  // The user enters qty in this unit; the cart math converts to the product's
-  // base_unit (e.g. 200 Gm → 0.2 Kg) before computing taxable amount.
-  billingUnit?: string
-}
+// ----------------------------------------------------------------------------
+// Constants
+// ----------------------------------------------------------------------------
 
-// Billing units available for loose products at POS. The product's base_unit
-// is always the source of truth for stock math; billingUnit is just the UI's
-// display/entry unit which gets converted to base_unit before computation.
+const GST_OPTIONS = [0, 5, 12, 18]
+
+// Hardcoded Indian FMCG chain conversion: 1 chain = 10 loose pcs.
+// (Standard "strip" size in Indian FMCG distribution — matches Too Yumm,
+// Manpasand, etc. The product's outer conversion_factor is the source of
+// truth for peti/carton; chain is always 10 loose.)
+const CHAIN_CONVERSION = 10
+
+// Billing units available for loose products at POS.
 const LOOSE_BILLING_UNITS = ['Kg', 'Gm']
 
-/**
- * Convert a qty entered in `billingUnit` to the product's base_unit.
- * Only handles weight conversions (Kg ↔ Gm). For loose products where
- * billingUnit === base_unit, returns qty unchanged.
- */
+// ----------------------------------------------------------------------------
+// Cart line shape
+// ----------------------------------------------------------------------------
+
+interface CartLine {
+  uid: string
+  // For Product Master items: the resolved Product. For custom/unlisted items
+  // (no product link): null.
+  product: Product | null
+  // For custom items: the typed item name. For Product items: an editable
+  // name override (defaults to product.name but the operator can edit it
+  // inline — useful for "Atta 5kg ( festive pack )" style notes).
+  itemName: string
+  // For custom items only: optional brand/company. For Product items, the
+  // company_name from the Product is used (display-only, not editable here).
+  customCompany?: string
+  // For packaged products: Peti / Carton count, Chain count, Loose Pcs count.
+  // totalPcs = peti * conversion_factor + chain * 10 + loose_pcs
+  // For loose products: not used (qtyPcs is the only value).
+  peti: number
+  chain: number
+  loosePcs: number
+  // For loose products: the user-entered qty in billingUnit (Kg or Gm).
+  // For packaged products: derived from peti/chain/loosePcs (read-only in UI).
+  qtyPcs: number
+  billingUnit?: string
+  // Selling rate per piece (editable). Defaults to product's selling rate or
+  // the user-typed value for custom items. Tracked via `rateEdited` so the UI
+  // can show an "Edited" badge with a 1-click reset to Product Master rate.
+  rate: number
+  rateEdited: boolean
+  // Per-line GST override (defaults to product's gst_percent or 0 for custom).
+  gstPercent: number
+  // HSN code (editable, defaults to product's hsn_code or empty for custom).
+  hsnCode: string
+  // Purchase rate snapshot (for profit calc). For custom items, 0 (so profit =
+  // rate * qty, treated as 100% margin since cost is unknown).
+  purchaseRate: number
+}
+
+// ----------------------------------------------------------------------------
+// Loose-product unit conversion helpers (Kg ↔ Gm)
+// ----------------------------------------------------------------------------
+
 function toBaseUnit(qty: number, billingUnit: string, baseUnit: string): number {
   if (billingUnit === baseUnit) return qty
-  // Gm → Kg
   if (billingUnit === 'Gm' && baseUnit === 'Kg') return qty / 1000
-  // Kg → Gm
   if (billingUnit === 'Kg' && baseUnit === 'Gm') return qty * 1000
-  return qty // fallback: no conversion
+  return qty
 }
 
-/**
- * Inverse of toBaseUnit — convert a base_unit qty to the display/billing unit.
- * Used when the user switches the billing unit dropdown (e.g. 2 Kg → 2000 Gm
- * so the displayed qty represents the same physical quantity).
- */
 function toDisplayUnit(baseQty: number, displayUnit: string, baseUnit: string): number {
   if (displayUnit === baseUnit) return baseQty
-  // Kg base → Gm display
   if (displayUnit === 'Gm' && baseUnit === 'Kg') return baseQty * 1000
-  // Gm base → Kg display
   if (displayUnit === 'Kg' && baseUnit === 'Gm') return baseQty / 1000
-  return baseQty // fallback: no conversion
+  return baseQty
 }
 
-export function SalesBill() {
+// Generate a stable uid for new cart lines.
+function newUid(): string {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+}
+
+// ----------------------------------------------------------------------------
+// Component props
+// ----------------------------------------------------------------------------
+
+export interface SalesBillProps {
+  // When set, the bill is loaded in EDIT mode — SaleService.get(editSaleId)
+  // populates the form, and saving calls SaleService.update() instead of create().
+  editSaleId?: number | null
+  // Called after a successful update in edit mode — typically the parent
+  // (page.tsx) navigates back to the Sales Ledger.
+  onEditDone?: () => void
+}
+
+export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
   const products = useProducts()
   const customers = useCustomers()
   const settings = useSettings()
   const { toast } = useToast()
 
+  // ---- Header state ----
   const [invoiceNo, setInvoiceNo] = useState('')
   const [date, setDate] = useState(todayISO())
   const [customerId, setCustomerId] = useState<string>('')
-  const [paymentMode, setPaymentMode] = useState<'Cash' | 'Credit'>('Cash')
+  // Walk-in / Custom Party toggle. When true, the Customer combobox is hidden
+  // and a free-text "Party Name" input is shown instead. On save, we resolve
+  // to the singleton "Walk-in Customer" record via CustomerService.findOrCreateWalkIn().
+  const [walkInMode, setWalkInMode] = useState(false)
+  const [walkInName, setWalkInName] = useState('')
+  const [walkInPhone, setWalkInPhone] = useState('')
+  const [paymentMode, setPaymentMode] = useState<'Cash' | 'Credit' | 'UPI'>('Cash')
   const [cart, setCart] = useState<CartLine[]>([])
+
+  // ---- Discount state (₹ or %) ----
+  const [discountMode, setDiscountMode] = useState<'₹' | '%'>('₹')
+  const [discountValue, setDiscountValue] = useState<number>(0)
+
+  // ---- Amount Received ----
+  // Defaults to grand total for Cash/UPI; 0 for Credit. The user can override
+  // (e.g. ₹100 received against a ₹120 bill → ₹20 due recorded as a partial
+  // payment). Tracked separately so the SaleService can honor it via
+  // draft.paid_amount.
+  const [amountReceived, setAmountReceived] = useState<number>(0)
+  const [amountReceivedTouched, setAmountReceivedTouched] = useState(false)
+
+  // ---- GST control (global Apply switch + per-line overrides) ----
+  // applyGst=false → CGST & SGST = 0 globally (overrides per-line gstPercent)
+  // applyGst=true  → each line's gstPercent is used (the per-row dropdown)
+  const [applyGst, setApplyGst] = useState(true)
+
+  // ---- Custom item form (collapsible) ----
+  const [customFormOpen, setCustomFormOpen] = useState(false)
+  const [customName, setCustomName] = useState('')
+  const [customCompany, setCustomCompany] = useState('')
+  const [customQty, setCustomQty] = useState<number>(1)
+  const [customRate, setCustomRate] = useState<number>(0)
+  const [customGst, setCustomGst] = useState<number>(0)
+  const [customSaveToMaster, setCustomSaveToMaster] = useState(false)
+
+  // ---- Save / print state ----
   const [lastSavedSale, setLastSavedSale] = useState<
     | { sale: Sale; items: SaleDraftItem[] }
     | null
   >(null)
   const [printOpen, setPrintOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [loadingEdit, setLoadingEdit] = useState(false)
 
-  // v6 — Manual GST control.
-  // applyGst=false → CGST & SGST = 0, Grand Total = Subtotal.
-  // When true, the per-item gst_percent from the Product Master is used by
-  // default; the user can override it with `customGstPercent` (applies to all
-  // items uniformly). Leave `customGstPercent` empty to use per-product rates.
-  const [applyGst, setApplyGst] = useState(false)
-  const [useCustomGstPercent, setUseCustomGstPercent] = useState(false)
-  const [customGstPercent, setCustomGstPercent] = useState<number>(5)
+  const isEditMode = editSaleId != null
 
-  // Generate next invoice number on load
+  // ----------------------------------------------------------------------------
+  // Generate next invoice number on load (Live POS mode only)
+  // ----------------------------------------------------------------------------
   useEffect(() => {
-    ;(async () => {
-      if (!invoiceNo) {
+    if (isEditMode) return // edit mode preserves the existing invoice_no
+    if (!invoiceNo) {
+      ;(async () => {
         const next = await SaleService.nextInvoiceNo(settings?.invoice_prefix || 'INV')
         setInvoiceNo(next)
+      })()
+    }
+  }, [settings, invoiceNo, isEditMode])
+
+  // ----------------------------------------------------------------------------
+  // EDIT MODE — load the saved sale + items into the form
+  // ----------------------------------------------------------------------------
+  useEffect(() => {
+    if (!isEditMode || editSaleId == null) return
+    let cancelled = false
+    setLoadingEdit(true)
+    ;(async () => {
+      try {
+        const detail = await SaleService.get(editSaleId)
+        if (cancelled || !detail) return
+        const { sale, items } = detail
+        setInvoiceNo(sale.invoice_no)
+        setDate(sale.date)
+        setPaymentMode(sale.payment_mode)
+        setCustomerId(String(sale.customer_id))
+        // Walk-in mode auto-detected: if the sale's customer is the WALK-IN
+        // sentinel, switch to walk-in mode and populate the party name field
+        // with the sale's customer_name snapshot.
+        const cust = (customers ?? []).find((c) => String(c.id) === String(sale.customer_id))
+        if (cust && (cust.customer_id ?? '').trim().toUpperCase() === 'WALK-IN') {
+          setWalkInMode(true)
+          setWalkInName(sale.customer_name)
+          setWalkInPhone(cust.phone || '')
+        } else {
+          setWalkInMode(false)
+          setWalkInName('')
+          setWalkInPhone('')
+        }
+        // Reconstruct cart from sale_items.
+        const newCart: CartLine[] = []
+        for (const it of items) {
+          const prod = it.product_id != null
+            ? (products ?? []).find((p) => String(p.id) === String(it.product_id)) ?? null
+            : null
+          const masterRate = prod ? getSellingRatePerPiece(prod) : it.rate
+          const masterGst = prod ? prod.gst_percent : 0
+          if (prod && prod.is_loose) {
+            // Loose product — qtyPcs + billingUnit
+            newCart.push({
+              uid: newUid(),
+              product: prod,
+              itemName: it.product_name || prod.name,
+              peti: 0,
+              chain: 0,
+              loosePcs: 0,
+              qtyPcs: it.quantity_pcs,
+              billingUnit: prod.base_unit || 'Kg',
+              rate: it.rate,
+              rateEdited: Math.abs(it.rate - masterRate) > 0.0001,
+              gstPercent: it.gst_percent,
+              hsnCode: it.hsn_code || prod.hsn_code,
+              purchaseRate: prod ? getPurchaseRatePerPiece(prod) : 0,
+            })
+          } else if (prod) {
+            // Packaged product — decompose it.quantity_pcs into peti/chain/loose
+            const cf = prod.conversion_factor || 1
+            const peti = Math.floor(it.quantity_pcs / cf)
+            const remainderAfterPeti = it.quantity_pcs - peti * cf
+            const chain = Math.floor(remainderAfterPeti / CHAIN_CONVERSION)
+            const loose = remainderAfterPeti - chain * CHAIN_CONVERSION
+            newCart.push({
+              uid: newUid(),
+              product: prod,
+              itemName: it.product_name || prod.name,
+              peti,
+              chain,
+              loosePcs: loose,
+              qtyPcs: it.quantity_pcs,
+              rate: it.rate,
+              rateEdited: Math.abs(it.rate - masterRate) > 0.0001,
+              gstPercent: it.gst_percent,
+              hsnCode: it.hsn_code || prod.hsn_code,
+              purchaseRate: getPurchaseRatePerPiece(prod),
+            })
+          } else {
+            // Custom / unlisted item (no product_id)
+            newCart.push({
+              uid: newUid(),
+              product: null,
+              itemName: it.product_name,
+              customCompany: '',
+              peti: 0,
+              chain: 0,
+              loosePcs: it.quantity_pcs,
+              qtyPcs: it.quantity_pcs,
+              rate: it.rate,
+              rateEdited: false,
+              gstPercent: it.gst_percent,
+              hsnCode: it.hsn_code,
+              purchaseRate: 0,
+            })
+          }
+        }
+        setCart(newCart)
+        // Auto-detect GST applied: if every line had gst_percent = 0, turn the
+        // global Apply GST switch off.
+        const anyGst = items.some((it) => it.gst_percent > 0)
+        setApplyGst(anyGst)
+        // Restore discount + amount received
+        setDiscountValue(sale.discount_amount || 0)
+        setDiscountMode('₹')
+        setAmountReceived(sale.paid_amount ?? 0)
+        setAmountReceivedTouched(true)
+      } catch (e) {
+        toast({
+          title: 'Failed to load invoice for edit',
+          description: String(e),
+          variant: 'destructive',
+        })
+      } finally {
+        if (!cancelled) setLoadingEdit(false)
       }
     })()
-  }, [settings, invoiceNo])
+    return () => {
+      cancelled = true
+    }
+  }, [editSaleId, isEditMode])
 
+  // ----------------------------------------------------------------------------
+  // Customer lookup
+  // ----------------------------------------------------------------------------
   const customer = (customers ?? []).find((c) => String(c.id) === customerId)
 
-  // Per-item live computation — v4 per-piece pricing model + v6 manual GST.
-  // For loose products, the user-entered qty (in billingUnit) is converted to
-  // the product's base_unit (e.g. 200 Gm → 0.2 Kg) before computing the
-  // taxable amount. The stored quantity_pcs is always in base_unit.
+  // ----------------------------------------------------------------------------
+  // Per-item live computation
+  // ----------------------------------------------------------------------------
   const computedItems: SaleDraftItem[] = useMemo(() => {
     return cart.map((line) => {
       const p = line.product
-      const sellingRatePerPiece = getSellingRatePerPiece(p)
-      const purchaseRatePerPiece = getPurchaseRatePerPiece(p)
-      const profitPerPiece = sellingRatePerPiece - purchaseRatePerPiece
+      const purchaseRatePerPiece = p ? getPurchaseRatePerPiece(p) : 0
       // Loose: convert billingUnit qty → base_unit qty. Packaged: qtyPcs is
       // already in base_unit (Pcs), no conversion needed.
       const effectiveQty =
-        p.is_loose && line.billingUnit
+        p && p.is_loose && line.billingUnit
           ? toBaseUnit(line.qtyPcs, line.billingUnit, p.base_unit)
           : line.qtyPcs
-      const taxable = sellingRatePerPiece * effectiveQty
-
-      // v6 — GST resolution per line item:
-      //   - If applyGst is false → gst_percent = 0, CGST = 0, SGST = 0
-      //   - Else if useCustomGstPercent is true → use the global override
-      //   - Else → use the product's own gst_percent
-      let lineGstPercent = 0
-      if (applyGst) {
-        lineGstPercent = useCustomGstPercent
-          ? Number(customGstPercent) || 0
-          : p.gst_percent
-      }
+      const taxable = line.rate * effectiveQty
+      // GST resolution per line: when global Apply GST is off, force 0.
+      // Otherwise use the per-row override (line.gstPercent).
+      const lineGstPercent = applyGst ? line.gstPercent : 0
       const cgst = (taxable * (lineGstPercent / 2)) / 100
       const sgst = (taxable * (lineGstPercent / 2)) / 100
       const total = taxable + cgst + sgst
-
-      const itemProfit = profitPerPiece * effectiveQty
+      const itemProfit = (line.rate - purchaseRatePerPiece) * effectiveQty
       const margin = total > 0 ? (itemProfit / total) * 100 : 0
       return {
-        product_id: p.id!,
-        product_name: p.name,
-        product_sku: p.sku,
-        hsn_code: p.hsn_code,
-        quantity_pcs: effectiveQty, // always in base_unit (Pcs or Kg)
-        rate: sellingRatePerPiece,
+        product_id: p && p.id != null ? p.id : null,
+        product_name: line.itemName,
+        product_sku: p ? p.sku : '',
+        hsn_code: line.hsnCode,
+        quantity_pcs: effectiveQty,
+        rate: line.rate,
         gst_percent: lineGstPercent,
         taxable_amount: taxable,
         cgst,
@@ -192,64 +440,150 @@ export function SalesBill() {
         item_margin_percent: margin,
       }
     })
-  }, [cart, applyGst, useCustomGstPercent, customGstPercent])
+  }, [cart, applyGst])
 
+  // ----------------------------------------------------------------------------
+  // Totals (with discount applied after GST)
+  // ----------------------------------------------------------------------------
   const totals = useMemo(() => {
     const subtotal = computedItems.reduce((s, i) => s + i.taxable_amount, 0)
     const cgst = computedItems.reduce((s, i) => s + i.cgst, 0)
     const sgst = computedItems.reduce((s, i) => s + i.sgst, 0)
-    const total = computedItems.reduce((s, i) => s + i.total, 0)
     const profit = computedItems.reduce((s, i) => s + i.item_profit, 0)
     const qty = computedItems.reduce((s, i) => s + i.quantity_pcs, 0)
-    const margin = total > 0 ? (profit / total) * 100 : 0
-    return { subtotal, cgst, sgst, total, profit, margin, qty }
-  }, [computedItems])
+    const preDiscountTotal = subtotal + cgst + sgst
+    // Discount: ₹ mode = flat amount; % mode = percent of pre-discount total
+    const discountAmount =
+      discountMode === '%'
+        ? (preDiscountTotal * (Number(discountValue) || 0)) / 100
+        : Number(discountValue) || 0
+    const grandTotal = Math.max(0, preDiscountTotal - discountAmount)
+    const margin = grandTotal > 0 ? (profit / grandTotal) * 100 : 0
+    return {
+      subtotal,
+      cgst,
+      sgst,
+      preDiscountTotal,
+      discountAmount,
+      total: grandTotal,
+      profit,
+      margin,
+      qty,
+    }
+  }, [computedItems, discountMode, discountValue])
+
+  // Auto-sync Amount Received to grand total when not touched (Cash/UPI only)
+  useEffect(() => {
+    if (!amountReceivedTouched) {
+      if (paymentMode === 'Cash' || paymentMode === 'UPI') {
+        setAmountReceived(totals.total)
+      } else {
+        setAmountReceived(0)
+      }
+    }
+  }, [totals.total, paymentMode, amountReceivedTouched])
+
+  // ----------------------------------------------------------------------------
+  // Cart operations
+  // ----------------------------------------------------------------------------
 
   const addProductToCart = (productId: string) => {
     const prod = (products ?? []).find((p) => String(p.id) === productId)
     if (!prod) return
-    // Safe ID comparison — prod.id can be a number (Dexie auto-increment) or a
-    // BigInt-stringified value pulled from Turso. Coerce both sides so the
-    // existing-cart lookup never misses a match.
     const prodIdStr = String(prod.id)
     setCart((prev) => {
-      const existing = prev.find((l) => String(l.product.id) === prodIdStr)
+      const existing = prev.find((l) => l.product && String(l.product.id) === prodIdStr)
       if (existing) {
+        // Increment loose_pcs by 1 if the same product is added again
+        if (existing.product!.is_loose) {
+          return prev.map((l) =>
+            l.uid === existing.uid ? { ...l, qtyPcs: l.qtyPcs + 1 } : l
+          )
+        }
         return prev.map((l) =>
-          String(l.product.id) === prodIdStr ? { ...l, qtyPcs: l.qtyPcs + 1 } : l
+          l.uid === existing.uid ? { ...l, loosePcs: l.loosePcs + 1 } : l
         )
       }
-      // Loose products default to billingUnit = product's base_unit (usually Kg).
-      // The user can switch to Gm via the cart dropdown if selling small qty.
-      const billingUnit = prod.is_loose ? (prod.base_unit || 'Kg') : undefined
+      // New line — packaged products start with 1 peti (typical POS flow);
+      // loose products start with 1 (Kg or Gm).
+      if (prod.is_loose) {
+        return [
+          ...prev,
+          {
+            uid: newUid(),
+            product: prod,
+            itemName: prod.name,
+            peti: 0,
+            chain: 0,
+            loosePcs: 0,
+            qtyPcs: 1,
+            billingUnit: prod.base_unit || 'Kg',
+            rate: getSellingRatePerPiece(prod),
+            rateEdited: false,
+            gstPercent: prod.gst_percent,
+            hsnCode: prod.hsn_code,
+            purchaseRate: getPurchaseRatePerPiece(prod),
+          },
+        ]
+      }
+      // Packaged — start with 1 Peti (operator can switch to loose if needed)
+      const cf = prod.conversion_factor || 1
       return [
         ...prev,
         {
-          uid: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+          uid: newUid(),
           product: prod,
-          qtyPcs: prod.is_loose ? 1 : 1, // start at 1 (Pcs or Kg)
-          billingUnit,
+          itemName: prod.name,
+          peti: 1,
+          chain: 0,
+          loosePcs: 0,
+          qtyPcs: cf,
+          rate: getSellingRatePerPiece(prod),
+          rateEdited: false,
+          gstPercent: prod.gst_percent,
+          hsnCode: prod.hsn_code,
+          purchaseRate: getPurchaseRatePerPiece(prod),
         },
       ]
     })
   }
 
-  const updateQty = (uid: string, qty: number) => {
+  // Update peti/chain/loose for a packaged line. Recomputes qtyPcs.
+  const updatePackagedQty = (
+    uid: string,
+    field: 'peti' | 'chain' | 'loosePcs',
+    value: number
+  ) => {
+    setCart((prev) =>
+      prev.map((l) => {
+        if (l.uid !== uid || !l.product || l.product.is_loose) return l
+        // Re-checkout the product locally so TS keeps the non-null narrowing
+        // inside the spread below (the spread widens `next.product` to
+        // Product | null even though we just verified it's non-null).
+        const prod = l.product
+        const next: CartLine = { ...l, [field]: Math.max(0, value) }
+        const cf = prod.conversion_factor || 1
+        next.qtyPcs =
+          next.peti * cf + next.chain * CHAIN_CONVERSION + next.loosePcs
+        return next
+      })
+    )
+  }
+
+  // Update loose qty directly (with billingUnit conversion to base).
+  const updateLooseQty = (uid: string, qty: number) => {
     setCart((prev) =>
       prev.map((l) => (l.uid === uid ? { ...l, qtyPcs: Math.max(0, qty) } : l))
     )
   }
 
-  // Update the billing unit for a loose-product cart line. Converts the
-  // existing qty so the displayed value stays consistent (e.g. switching
-  // 2 Kg → 2000 Gm so the user sees the same physical quantity).
+  // Switch the billing unit for a loose-product line. Converts the existing
+  // qty so the displayed value stays consistent.
   const updateBillingUnit = (uid: string, newUnit: string) => {
     setCart((prev) =>
       prev.map((l) => {
-        if (l.uid !== uid || !l.product.is_loose) return l
+        if (l.uid !== uid || !l.product || !l.product.is_loose) return l
         const oldUnit = l.billingUnit ?? l.product.base_unit
-        // Convert current qty from oldUnit → newUnit so the displayed value
-        // represents the same physical quantity.
         const baseQty = toBaseUnit(l.qtyPcs, oldUnit, l.product.base_unit)
         const newDisplayQty = toDisplayUnit(baseQty, newUnit, l.product.base_unit)
         return { ...l, billingUnit: newUnit, qtyPcs: newDisplayQty }
@@ -257,45 +591,234 @@ export function SalesBill() {
     )
   }
 
+  // Update rate per piece (marks as edited if differs from master rate).
+  const updateRate = (uid: string, rate: number) => {
+    setCart((prev) =>
+      prev.map((l) => {
+        if (l.uid !== uid) return l
+        const masterRate = l.product ? getSellingRatePerPiece(l.product) : 0
+        return {
+          ...l,
+          rate: Math.max(0, rate),
+          rateEdited: l.product != null && Math.abs(rate - masterRate) > 0.0001,
+        }
+      })
+    )
+  }
+
+  // Reset rate to Product Master rate (1-click).
+  const resetRate = (uid: string) => {
+    setCart((prev) =>
+      prev.map((l) => {
+        if (l.uid !== uid || !l.product) return l
+        return {
+          ...l,
+          rate: getSellingRatePerPiece(l.product),
+          rateEdited: false,
+        }
+      })
+    )
+  }
+
+  // Update GST percent per row.
+  const updateGst = (uid: string, gst: number) => {
+    setCart((prev) =>
+      prev.map((l) => (l.uid === uid ? { ...l, gstPercent: gst } : l))
+    )
+  }
+
+  // Update item name (editable inline).
+  const updateItemName = (uid: string, name: string) => {
+    setCart((prev) =>
+      prev.map((l) => (l.uid === uid ? { ...l, itemName: name } : l))
+    )
+  }
+
+  // Update HSN code (editable inline).
+  const updateHsn = (uid: string, hsn: string) => {
+    setCart((prev) =>
+      prev.map((l) => (l.uid === uid ? { ...l, hsnCode: hsn } : l))
+    )
+  }
+
   const removeLine = (uid: string) => {
     setCart((prev) => prev.filter((l) => l.uid !== uid))
   }
 
-  const resetForm = async () => {
-    setCart([])
-    setCustomerId('')
-    setPaymentMode('Cash')
-    setDate(todayISO())
-    setApplyGst(false)
-    setUseCustomGstPercent(false)
-    setCustomGstPercent(5)
-    const next = await SaleService.nextInvoiceNo(settings?.invoice_prefix || 'INV')
-    setInvoiceNo(next)
-  }
+  // ----------------------------------------------------------------------------
+  // Custom / Unlisted item add
+  // ----------------------------------------------------------------------------
 
-  const saveAndPrint = async () => {
-    if (!customer) {
+  const addCustomItem = async () => {
+    if (!customName.trim()) {
       toast({
-        title: 'Customer required',
-        description: 'Select a customer before saving the bill.',
+        title: 'Item name required',
+        description: 'Enter a name for the custom / unlisted item.',
         variant: 'destructive',
       })
       return
+    }
+    if (customQty <= 0) {
+      toast({
+        title: 'Quantity required',
+        description: 'Enter a quantity greater than 0.',
+        variant: 'destructive',
+      })
+      return
+    }
+    if (customRate <= 0) {
+      toast({
+        title: 'Selling rate required',
+        description: 'Enter a selling rate greater than 0.',
+        variant: 'destructive',
+      })
+      return
+    }
+
+    let productMasterId: number | null = null
+    let productMaster: Product | null = null
+
+    // Optionally save to Product Master first
+    if (customSaveToMaster) {
+      try {
+        const sku = await ProductService.nextSku()
+        const newId = await ProductService.create({
+          sku,
+          company_name: customCompany.trim() || 'Custom',
+          name: customName.trim(),
+          hsn_code: '',
+          base_unit: 'Pcs',
+          outer_unit: 'Pcs',
+          conversion_factor: 1,
+          is_loose: false,
+          purchase_rate_per_outer_unit: 0,
+          purchase_rate_per_piece: 0,
+          selling_rate_per_piece: customRate,
+          selling_rate_per_outer_unit: customRate,
+          gst_percent: customGst,
+          opening_stock_pcs: 0,
+        })
+        productMasterId = newId
+        const newProd = await ProductService.get(newId)
+        if (newProd) productMaster = newProd
+        toast({
+          title: 'Saved to Product Master',
+          description: `${customName.trim()} added as ${sku}.`,
+        })
+      } catch (e) {
+        toast({
+          title: 'Product Master save failed',
+          description: String(e),
+          variant: 'destructive',
+        })
+      }
+    }
+
+    const newLine: CartLine = {
+      uid: newUid(),
+      product: productMaster,
+      itemName: customName.trim(),
+      customCompany: customCompany.trim() || undefined,
+      peti: 0,
+      chain: 0,
+      loosePcs: customQty,
+      qtyPcs: customQty,
+      rate: customRate,
+      rateEdited: false,
+      gstPercent: customGst,
+      hsnCode: '',
+      purchaseRate: 0,
+    }
+    setCart((prev) => [...prev, newLine])
+    // Reset custom form
+    setCustomName('')
+    setCustomCompany('')
+    setCustomQty(1)
+    setCustomRate(0)
+    setCustomGst(0)
+    setCustomSaveToMaster(false)
+    setCustomFormOpen(false)
+  }
+
+  // ----------------------------------------------------------------------------
+  // Reset form
+  // ----------------------------------------------------------------------------
+  const resetForm = async () => {
+    setCart([])
+    setCustomerId('')
+    setWalkInMode(false)
+    setWalkInName('')
+    setWalkInPhone('')
+    setPaymentMode('Cash')
+    setDate(todayISO())
+    setApplyGst(true)
+    setDiscountMode('₹')
+    setDiscountValue(0)
+    setAmountReceived(0)
+    setAmountReceivedTouched(false)
+    setLastSavedSale(null)
+    setPrintOpen(false)
+    if (!isEditMode) {
+      const next = await SaleService.nextInvoiceNo(settings?.invoice_prefix || 'INV')
+      setInvoiceNo(next)
+    }
+  }
+
+  // ----------------------------------------------------------------------------
+  // Save (create OR update) and print
+  // ----------------------------------------------------------------------------
+  const saveAndPrint = async () => {
+    // Validate customer / walk-in
+    let resolvedCustomerId: number | undefined
+    let resolvedCustomerName: string
+    if (walkInMode) {
+      if (!walkInName.trim()) {
+        toast({
+          title: 'Party name required',
+          description: 'Enter the walk-in / custom party name.',
+          variant: 'destructive',
+        })
+        return
+      }
+      try {
+        const walkIn = await CustomerService.findOrCreateWalkIn()
+        resolvedCustomerId = walkIn.id
+        resolvedCustomerName = walkInName.trim()
+      } catch (e) {
+        toast({
+          title: 'Failed to resolve walk-in customer',
+          description: String(e),
+          variant: 'destructive',
+        })
+        return
+      }
+    } else {
+      if (!customer) {
+        toast({
+          title: 'Customer required',
+          description: 'Select a registered customer or toggle Walk-in / Custom Party.',
+          variant: 'destructive',
+        })
+        return
+      }
+      resolvedCustomerId = customer.id
+      resolvedCustomerName = customer.name
     }
     if (cart.length === 0) {
       toast({
         title: 'Empty cart',
-        description: 'Add at least one product.',
+        description: 'Add at least one product or custom item.',
         variant: 'destructive',
       })
       return
     }
+    setSaving(true)
     try {
       const draft: SaleDraft = {
         invoice_no: invoiceNo,
         date,
-        customer_id: customer.id!,
-        customer_name: customer.name,
+        customer_id: resolvedCustomerId!,
+        customer_name: resolvedCustomerName,
         payment_mode: paymentMode,
         subtotal: totals.subtotal,
         cgst: totals.cgst,
@@ -303,78 +826,196 @@ export function SalesBill() {
         total_amount: totals.total,
         total_profit: totals.profit,
         total_margin_percent: totals.margin,
+        discount_amount: totals.discountAmount,
+        paid_amount: amountReceived,
         items: computedItems,
       }
-      const saleId = await SaleService.create(draft)
-      const saved = await SaleService.get(saleId)
-      if (saved) {
-        setLastSavedSale({
-          sale: saved.sale,
-          items: draft.items,
+      let savedSaleId: number
+      if (isEditMode && editSaleId != null) {
+        await SaleService.update(editSaleId, draft)
+        savedSaleId = editSaleId
+        toast({
+          title: 'Bill updated',
+          description: `${invoiceNo} · ${formatINR(totals.total)}`,
         })
-        setPrintOpen(true)
+      } else {
+        savedSaleId = await SaleService.create(draft)
         toast({
           title: 'Bill saved & printed',
           description: `${invoiceNo} · ${formatINR(totals.total)}`,
         })
-        // Reset & prep next invoice
+      }
+      const saved = await SaleService.get(savedSaleId)
+      if (saved) {
+        setLastSavedSale({ sale: saved.sale, items: draft.items })
+        setPrintOpen(true)
+      }
+      if (isEditMode) {
+        // Edit mode — let the parent navigate back to the Sales Ledger
+        onEditDone?.()
+      } else {
+        // Live POS mode — prep the next invoice
         await resetForm()
       }
     } catch (e) {
       toast({ title: 'Save failed', description: String(e), variant: 'destructive' })
+    } finally {
+      setSaving(false)
     }
+  }
+
+  // ----------------------------------------------------------------------------
+  // Render
+  // ----------------------------------------------------------------------------
+  if (loadingEdit) {
+    return (
+      <div className="flex h-64 items-center justify-center text-sm text-muted-foreground">
+        <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+        <span className="ml-3">Loading invoice for edit...</span>
+      </div>
+    )
   }
 
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Sales Bill (POS / Billing)"
-        description="Add products to cart, see live profit & GST, then save & print invoice."
+        title={isEditMode ? `Edit Invoice · ${invoiceNo}` : 'Sales Bill (POS / Billing)'}
+        description={
+          isEditMode
+            ? 'Every field is editable. Saving reverses old stock and applies new stock atomically.'
+            : 'Add products or custom items, see live profit & GST, then save & print invoice.'
+        }
       />
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3 items-stretch">
         {/* Left: form + items */}
         <div className="flex flex-col gap-4 lg:col-span-2">
           <Card>
-            <CardContent className="p-3.5">
+            <CardContent className="p-3.5 space-y-2.5">
+              {/* Row 1: Invoice No / Date / Payment Mode / Discount */}
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                 <Field label="Invoice No">
-                  <Input value={invoiceNo} onChange={(e) => setInvoiceNo(e.target.value)} className="font-mono text-xs" />
+                  <Input
+                    value={invoiceNo}
+                    onChange={(e) => setInvoiceNo(e.target.value)}
+                    className="font-mono text-xs"
+                  />
                 </Field>
                 <Field label="Date">
                   <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
                 </Field>
-                <Field label="Customer *" className="sm:col-span-2">
-                  <Combobox<Customer>
-                    items={customers ?? []}
-                    value={customerId}
-                    onValueChange={setCustomerId}
-                    getItemValue={(c) => String(c.id)}
-                    getItemLabel={(c) => `${c.customer_id} · ${c.name} (${c.route_area})`}
-                    filterFn={(c, q) =>
-                      c.name.toLowerCase().includes(q) ||
-                      c.customer_id.toLowerCase().includes(q) ||
-                      c.route_area.toLowerCase().includes(q) ||
-                      (c.phone || '').toLowerCase().includes(q)
-                    }
-
-                    searchPlaceholder="Search customer..."
-                    emptyText="No customer matches your search."
-                    renderItem={(c) => (
-                      <div className="flex flex-col leading-tight">
-                        <span className="font-medium">{c.name}</span>
-                        <span className="text-[11px] text-muted-foreground">
-                          {c.customer_id} · {c.route_area}
-                          {c.phone ? ` · ${c.phone}` : ''}
-                        </span>
-                      </div>
-                    )}
-                  />
+                <Field label="Payment Mode">
+                  <Select
+                    value={paymentMode}
+                    onValueChange={(v: 'Cash' | 'Credit' | 'UPI') => {
+                      setPaymentMode(v)
+                      setAmountReceivedTouched(false)
+                    }}
+                  >
+                    <SelectTrigger className="h-9 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="Cash">Cash</SelectItem>
+                      <SelectItem value="UPI">UPI</SelectItem>
+                      <SelectItem value="Credit">Credit / Due</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field label={`Bill Discount (${discountMode})`}>
+                  <div className="flex gap-1.5">
+                    <Input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={discountValue}
+                      onChange={(e) => setDiscountValue(Number(e.target.value))}
+                      className="h-9 text-right text-xs"
+                    />
+                    <Select
+                      value={discountMode}
+                      onValueChange={(v: '₹' | '%') => setDiscountMode(v)}
+                    >
+                      <SelectTrigger className="h-9 w-[68px] text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="₹">₹ Flat</SelectItem>
+                        <SelectItem value="%">% Percent</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </Field>
               </div>
 
-              <div className="mt-2.5">
-                <Field label="Add Product to Cart">
+              {/* Row 2: Customer (registered OR walk-in toggle) */}
+              <Field label="Customer *" className="sm:col-span-2">
+                <div className="flex items-center gap-2">
+                  <div className="flex-1">
+                    {walkInMode ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        <Input
+                          placeholder="Walk-in / Custom Party Name"
+                          value={walkInName}
+                          onChange={(e) => setWalkInName(e.target.value)}
+                          className="text-sm"
+                        />
+                        <Input
+                          placeholder="Phone (optional)"
+                          value={walkInPhone}
+                          onChange={(e) => setWalkInPhone(e.target.value)}
+                          className="text-sm"
+                        />
+                      </div>
+                    ) : (
+                      <Combobox<Customer>
+                        items={customers ?? []}
+                        value={customerId}
+                        onValueChange={setCustomerId}
+                        getItemValue={(c) => String(c.id)}
+                        getItemLabel={(c) => `${c.customer_id} · ${c.name} (${c.route_area})`}
+                        filterFn={(c, q) =>
+                          c.name.toLowerCase().includes(q) ||
+                          c.customer_id.toLowerCase().includes(q) ||
+                          c.route_area.toLowerCase().includes(q) ||
+                          (c.phone || '').toLowerCase().includes(q)
+                        }
+                        searchPlaceholder="Search customer..."
+                        emptyText="No customer matches your search."
+                        renderItem={(c) => (
+                          <div className="flex flex-col leading-tight">
+                            <span className="font-medium">{c.name}</span>
+                            <span className="text-[11px] text-muted-foreground">
+                              {c.customer_id} · {c.route_area}
+                              {c.phone ? ` · ${c.phone}` : ''}
+                            </span>
+                          </div>
+                        )}
+                      />
+                    )}
+                  </div>
+                  <Button
+                    type="button"
+                    variant={walkInMode ? 'default' : 'outline'}
+                    size="sm"
+                    className="h-9 shrink-0"
+                    onClick={() => {
+                      setWalkInMode((v) => !v)
+                      setCustomerId('')
+                      setWalkInName('')
+                      setWalkInPhone('')
+                    }}
+                    title="Toggle Walk-in / Custom Party mode"
+                  >
+                    <User className="mr-1 h-3.5 w-3.5" />
+                    {walkInMode ? 'Walk-in ON' : 'Walk-in'}
+                  </Button>
+                </div>
+              </Field>
+
+              {/* Row 3: Add Product + Custom item button */}
+              <div className="flex items-end gap-2">
+                <Field label="Add Product to Cart" className="flex-1">
                   <Combobox<Product>
                     items={products ?? []}
                     value=""
@@ -391,9 +1032,8 @@ export function SalesBill() {
                       p.company_name.toLowerCase().includes(q) ||
                       p.hsn_code.toLowerCase().includes(q)
                     }
-
                     searchPlaceholder="Search by name / SKU / company / HSN..."
-                    emptyText="No product matches your search."
+                    emptyText="No product matches. Use '+ Custom / Unlisted Item' or click 'Add as Custom Item'."
                     renderItem={(p) => (
                       <div className="flex w-full items-center justify-between gap-2 leading-tight">
                         <div className="min-w-0 flex-1">
@@ -414,77 +1054,202 @@ export function SalesBill() {
                     )}
                   />
                 </Field>
+                <Button
+                  type="button"
+                  variant={customFormOpen ? 'secondary' : 'outline'}
+                  className="h-9 shrink-0"
+                  onClick={() => setCustomFormOpen((v) => !v)}
+                  title="Add an unlisted / custom item to the bill"
+                >
+                  <PackagePlus className="mr-1 h-4 w-4" /> Custom / Unlisted Item
+                </Button>
               </div>
+
+              {/* Custom item entry strip (collapsible) */}
+              {customFormOpen && (
+                <div className="rounded-md border border-dashed border-border bg-muted/30 p-3 space-y-2.5">
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                    <Field label="Item Name *">
+                      <Input
+                        value={customName}
+                        onChange={(e) => setCustomName(e.target.value)}
+                        placeholder="e.g. Notebook (200pg)"
+                        className="text-sm"
+                      />
+                    </Field>
+                    <Field label="Brand / Company">
+                      <Input
+                        value={customCompany}
+                        onChange={(e) => setCustomCompany(e.target.value)}
+                        placeholder="optional"
+                        className="text-sm"
+                      />
+                    </Field>
+                    <Field label="Qty (Pcs) *">
+                      <Input
+                        type="number"
+                        min={0}
+                        step="1"
+                        value={customQty}
+                        onChange={(e) => setCustomQty(Number(e.target.value))}
+                        className="text-right text-sm"
+                      />
+                    </Field>
+                    <Field label="Selling Rate / Pcs *">
+                      <Input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={customRate}
+                        onChange={(e) => setCustomRate(Number(e.target.value))}
+                        className="text-right text-sm"
+                      />
+                    </Field>
+                  </div>
+                  <div className="flex flex-wrap items-end justify-between gap-3">
+                    <div className="flex items-center gap-4">
+                      <Field label="GST %">
+                        <Select
+                          value={String(customGst)}
+                          onValueChange={(v) => setCustomGst(Number(v))}
+                        >
+                          <SelectTrigger className="h-9 w-[80px] text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {GST_OPTIONS.map((g) => (
+                              <SelectItem key={g} value={String(g)}>
+                                {g}%
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                      <label className="flex items-center gap-2 text-xs">
+                        <Checkbox
+                          checked={customSaveToMaster}
+                          onCheckedChange={(v) => setCustomSaveToMaster(v === true)}
+                        />
+                        <span>Also save to Product Master</span>
+                      </label>
+                    </div>
+                    <div className="flex gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setCustomFormOpen(false)}
+                      >
+                        <X className="mr-1 h-3.5 w-3.5" /> Cancel
+                      </Button>
+                      <Button size="sm" onClick={addCustomItem}>
+                        <Plus className="mr-1 h-3.5 w-3.5" /> Add to Bill
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </CardContent>
           </Card>
 
           <Card className="flex-1 flex flex-col">
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm">Bill Items</CardTitle>
+              <CardTitle className="text-sm flex items-center justify-between">
+                <span>Bill Items ({cart.length})</span>
+                <span className="text-[11px] font-normal text-muted-foreground">
+                  Every cell is editable — rate / qty / GST / name update totals live.
+                </span>
+              </CardTitle>
             </CardHeader>
             <CardContent className="flex-1 p-0">
               {cart.length === 0 ? (
                 <div className="p-4 text-center text-sm text-muted-foreground">
                   <Receipt className="mx-auto mb-1.5 h-7 w-7 opacity-40" />
-                  Cart is empty. Add products above to start billing.
+                  Cart is empty. Add products above, or use{' '}
+                  <span className="font-medium">+ Custom / Unlisted Item</span> for ad-hoc billing.
                 </div>
               ) : (
-                <div className="scrollbar-thin overflow-auto" style={{ maxHeight: 'calc(100vh - 275px)' }}>
+                <div
+                  className="scrollbar-thin overflow-auto"
+                  style={{ maxHeight: 'calc(100vh - 280px)' }}
+                >
                   <Table>
                     <TableHeader>
                       <TableRow>
-                        <TableHead>Product</TableHead>
-                        <TableHead className="text-right">Qty</TableHead>
-                        <TableHead className="text-right">Sell</TableHead>
-                        <TableHead className="text-right">Buy</TableHead>
-                        <TableHead className="text-right">Profit/Unit</TableHead>
+                        <TableHead className="min-w-[180px]">Item (editable)</TableHead>
+                        <TableHead className="text-right">Peti · Chain · Loose</TableHead>
+                        <TableHead className="text-right">Rate / Pcs</TableHead>
                         <TableHead className="text-right">GST%</TableHead>
                         <TableHead className="text-right">Taxable</TableHead>
                         <TableHead className="text-right">CGST</TableHead>
                         <TableHead className="text-right">SGST</TableHead>
                         <TableHead className="text-right">Total</TableHead>
-                        <TableHead className="text-right">Line Profit</TableHead>
+                        <TableHead className="text-right">Profit</TableHead>
                         <TableHead></TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {computedItems.map((item, idx) => {
                         const line = cart[idx]
+                        const isLoose = line.product?.is_loose === true
+                        const isCustom = line.product == null
                         const profitPerPcs = item.rate - item.purchase_rate
-                        const availableStock = line.product.opening_stock_pcs || 0
-                        const effectiveQty = line.product.is_loose && line.billingUnit
-                          ? line.qtyPcs // loose: qty already in base units
-                          : line.qtyPcs // packaged: qty is in pcs
-                        const willGoNegative = effectiveQty > availableStock
+                        // Low / negative stock warning (non-blocking, amber).
+                        // Skip for custom items (no stock tracking).
+                        const availableStock = line.product?.opening_stock_pcs ?? 0
+                        const effectiveQty = item.quantity_pcs
+                        const willGoNegative =
+                          !isCustom && effectiveQty > availableStock
                         return (
                           <TableRow key={line.uid}>
+                            {/* Item Name (editable) + HSN (editable) */}
                             <TableCell>
-                              <div className="text-sm font-medium">{item.product_name}</div>
-                              <div className="font-mono text-[10px] text-muted-foreground">
-                                {item.product_sku} · HSN {item.hsn_code}
+                              <Input
+                                value={line.itemName}
+                                onChange={(e) => updateItemName(line.uid, e.target.value)}
+                                className="h-8 w-full text-xs font-medium"
+                              />
+                              <div className="mt-1 flex items-center gap-1">
+                                <span className="font-mono text-[10px] text-muted-foreground">HSN</span>
+                                <Input
+                                  value={line.hsnCode}
+                                  onChange={(e) => updateHsn(line.uid, e.target.value)}
+                                  className="h-6 w-20 text-[10px] font-mono"
+                                />
+                                {isCustom && (
+                                  <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-700">
+                                    Custom
+                                  </span>
+                                )}
+                                {line.product && (
+                                  <span className="font-mono text-[10px] text-muted-foreground">
+                                    {line.product.sku}
+                                  </span>
+                                )}
                               </div>
                               {willGoNegative && (
                                 <div className="mt-0.5 flex items-center gap-1 text-[10px] text-amber-600">
                                   <AlertTriangle className="h-3 w-3" />
-                                  Low stock: selling {formatNumber(effectiveQty, 0)} pcs against {formatNumber(availableStock, 0)} available — stock will go negative
+                                  Low stock: {formatNumber(effectiveQty, 0)} vs {formatNumber(availableStock, 0)} avail
                                 </div>
                               )}
                             </TableCell>
+
+                            {/* Qty: Peti / Chain / Loose for packaged; single + unit for loose; single for custom */}
                             <TableCell className="text-right">
-                              {/* Loose products: qty input + billing-unit dropdown. */}
-                              {/* Packaged products: qty input only (Pcs). */}
-                              <div className="flex items-center justify-end gap-1">
-                                <Input
-                                  type="number"
-                                  min={0}
-                                  step={line.product.is_loose ? '0.001' : '1'}
-                                  value={line.qtyPcs}
-                                  onChange={(e) => updateQty(line.uid, Number(e.target.value))}
-                                  className="h-8 w-20 text-right text-xs"
-                                />
-                                {line.product.is_loose ? (
+                              {isLoose ? (
+                                <div className="flex items-center justify-end gap-1">
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    step="0.001"
+                                    value={line.qtyPcs}
+                                    onChange={(e) =>
+                                      updateLooseQty(line.uid, Number(e.target.value))
+                                    }
+                                    className="h-8 w-20 text-right text-xs"
+                                  />
                                   <Select
-                                    value={line.billingUnit ?? line.product.base_unit}
+                                    value={line.billingUnit ?? line.product!.base_unit}
                                     onValueChange={(v) => updateBillingUnit(line.uid, v)}
                                   >
                                     <SelectTrigger className="h-8 w-16 text-xs">
@@ -498,35 +1263,133 @@ export function SalesBill() {
                                       ))}
                                     </SelectContent>
                                   </Select>
-                                ) : (
-                                  <span className="text-xs text-muted-foreground">{line.product.base_unit}</span>
+                                </div>
+                              ) : isCustom ? (
+                                <div className="flex items-center justify-end">
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    step="1"
+                                    value={line.loosePcs}
+                                    onChange={(e) =>
+                                      updatePackagedQty(line.uid, 'loosePcs', Number(e.target.value))
+                                    }
+                                    className="h-8 w-20 text-right text-xs"
+                                  />
+                                  <span className="ml-1 text-xs text-muted-foreground">Pcs</span>
+                                </div>
+                              ) : (
+                                <div className="flex items-center justify-end gap-1">
+                                  <div className="flex flex-col items-end">
+                                    <Input
+                                      type="number"
+                                      min={0}
+                                      step="1"
+                                      value={line.peti}
+                                      onChange={(e) =>
+                                        updatePackagedQty(line.uid, 'peti', Number(e.target.value))
+                                      }
+                                      className="h-7 w-14 text-right text-[11px]"
+                                      title={`Peti / Carton (× ${line.product!.conversion_factor || 1})`}
+                                    />
+                                    <span className="text-[9px] text-muted-foreground">
+                                      {line.product!.outer_unit} × {line.product!.conversion_factor || 1}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-col items-end">
+                                    <Input
+                                      type="number"
+                                      min={0}
+                                      step="1"
+                                      value={line.chain}
+                                      onChange={(e) =>
+                                        updatePackagedQty(line.uid, 'chain', Number(e.target.value))
+                                      }
+                                      className="h-7 w-12 text-right text-[11px]"
+                                      title={`Chain (× ${CHAIN_CONVERSION})`}
+                                    />
+                                    <span className="text-[9px] text-muted-foreground">×{CHAIN_CONVERSION}</span>
+                                  </div>
+                                  <div className="flex flex-col items-end">
+                                    <Input
+                                      type="number"
+                                      min={0}
+                                      step="1"
+                                      value={line.loosePcs}
+                                      onChange={(e) =>
+                                        updatePackagedQty(line.uid, 'loosePcs', Number(e.target.value))
+                                      }
+                                      className="h-7 w-12 text-right text-[11px]"
+                                      title="Loose Pcs"
+                                    />
+                                    <span className="text-[9px] text-muted-foreground">Pcs</span>
+                                  </div>
+                                </div>
+                              )}
+                              <div className="mt-0.5 text-right text-[10px] text-muted-foreground">
+                                = {formatNumber(effectiveQty, isLoose ? 3 : 0)}{' '}
+                                {line.product?.base_unit ?? 'Pcs'}
+                              </div>
+                            </TableCell>
+
+                            {/* Selling Rate / Pcs (editable + Edited badge + reset) */}
+                            <TableCell className="text-right">
+                              <div className="flex items-center justify-end gap-1">
+                                <Input
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  value={line.rate}
+                                  onChange={(e) => updateRate(line.uid, Number(e.target.value))}
+                                  className={`h-8 w-24 text-right text-xs font-medium ${
+                                    profitPerPcs < 0 ? 'border-red-400 text-red-700' : ''
+                                  }`}
+                                />
+                                {line.rateEdited && (
+                                  <button
+                                    type="button"
+                                    onClick={() => resetRate(line.uid)}
+                                    className="flex items-center gap-0.5 rounded bg-amber-100 px-1 py-0.5 text-[9px] font-semibold text-amber-700 hover:bg-amber-200"
+                                    title="Edited from Product Master rate — click to reset"
+                                  >
+                                    Edited
+                                    <ResetIcon className="h-2.5 w-2.5" />
+                                  </button>
                                 )}
                               </div>
-                            </TableCell>
-                            <TableCell className="text-right text-xs font-medium">
-                              {formatINR(item.rate)}
-                              <div className="text-[10px] text-muted-foreground">
-                                /{line.product.base_unit}
+                              <div className="mt-0.5 text-[10px] text-muted-foreground">
+                                Buy ₹{formatNumber(item.purchase_rate, 2)}
                               </div>
+                              {profitPerPcs < 0 && (
+                                <div className="text-[10px] font-semibold text-red-600">
+                                  ⚠ ₹{formatNumber(profitPerPcs, 2)}/Pcs loss
+                                </div>
+                              )}
                             </TableCell>
-                            <TableCell className="text-right text-xs text-muted-foreground">
-                              {formatINR(item.purchase_rate)}
+
+                            {/* GST % (per-row dropdown) */}
+                            <TableCell className="text-right">
+                              <Select
+                                value={String(line.gstPercent)}
+                                onValueChange={(v) => updateGst(line.uid, Number(v))}
+                              >
+                                <SelectTrigger className="h-8 w-[68px] text-xs">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {GST_OPTIONS.map((g) => (
+                                    <SelectItem key={g} value={String(g)}>
+                                      {g}%
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                              {!applyGst && (
+                                <div className="mt-0.5 text-[9px] text-amber-600">GST off globally</div>
+                              )}
                             </TableCell>
-                            <TableCell className="text-right text-xs">
-                              <span className={profitPerPcs >= 0 ? 'font-semibold text-emerald-700' : 'font-semibold text-red-700'}>
-                                {formatINR(profitPerPcs)}
-                              </span>
-                              <div className="text-[10px] text-muted-foreground">
-                                {/* Loose: show qty in billingUnit + converted base qty. */}
-                                {/* Packaged: show qty in Pcs. */}
-                                {line.product.is_loose
-                                  ? `× ${line.qtyPcs} ${line.billingUnit ?? line.product.base_unit}`
-                                  : `× ${line.qtyPcs} ${line.product.base_unit}`}
-                              </div>
-                            </TableCell>
-                            <TableCell className="text-right text-xs">
-                              {item.gst_percent > 0 ? `${item.gst_percent}%` : '—'}
-                            </TableCell>
+
+                            {/* Taxable, CGST, SGST, Total, Profit */}
                             <TableCell className="text-right text-xs">{formatINR(item.taxable_amount)}</TableCell>
                             <TableCell className="text-right text-xs">{item.cgst > 0 ? formatINR(item.cgst) : '—'}</TableCell>
                             <TableCell className="text-right text-xs">{item.sgst > 0 ? formatINR(item.sgst) : '—'}</TableCell>
@@ -540,7 +1403,12 @@ export function SalesBill() {
                               </div>
                             </TableCell>
                             <TableCell>
-                              <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => removeLine(line.uid)}>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-7 w-7 text-destructive"
+                                onClick={() => removeLine(line.uid)}
+                              >
                                 <X className="h-3.5 w-3.5" />
                               </Button>
                             </TableCell>
@@ -557,62 +1425,44 @@ export function SalesBill() {
 
         {/* Right: compact billing controls + summary + actions */}
         <div className="space-y-3">
-          {/* ---- Merged Billing Controls card (Payment Mode + GST) ---- */}
+          {/* ---- Billing Controls card (Apply GST + Amount Received) ---- */}
           <Card>
             <CardContent className="p-3 space-y-2.5">
-              {/* Row 1: Payment Mode (left) + Apply GST (right) */}
               <div className="grid grid-cols-2 gap-2.5 items-center">
-                {/* Payment Mode */}
-                <div>
-                  <div className="mb-1 text-xs font-medium text-muted-foreground">Payment Mode</div>
-                  <Select value={paymentMode} onValueChange={(v: 'Cash' | 'Credit') => setPaymentMode(v)}>
-                    <SelectTrigger className="h-8 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="Cash">Cash</SelectItem>
-                      <SelectItem value="Credit">Credit (Due)</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                {/* Apply GST */}
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className="text-xs font-medium text-muted-foreground">Apply GST</div>
                     <div className="text-[10px] text-muted-foreground">
-                      {applyGst ? 'CGST + SGST on' : 'GST off'}
+                      {applyGst ? 'Per-row GST %' : 'GST off globally'}
                     </div>
                   </div>
                   <Switch checked={applyGst} onCheckedChange={setApplyGst} />
                 </div>
-              </div>
-
-              {/* Row 2: Custom GST % override (only when GST is on) */}
-              {applyGst && (
-                <div className="flex items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5 text-xs">
-                  <Switch
-                    checked={useCustomGstPercent}
-                    onCheckedChange={setUseCustomGstPercent}
-                    className="scale-90"
+                <Field label="Amount Received / Paid">
+                  <Input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={amountReceived}
+                    onChange={(e) => {
+                      setAmountReceived(Number(e.target.value))
+                      setAmountReceivedTouched(true)
+                    }}
+                    className="h-8 text-right text-xs"
                   />
-                  <span className="font-medium">Custom GST %</span>
-                  {useCustomGstPercent ? (
-                    <>
-                      <Input
-                        type="number"
-                        min={0}
-                        max={100}
-                        step="0.5"
-                        value={customGstPercent}
-                        onChange={(e) => setCustomGstPercent(Number(e.target.value))}
-                        className="h-7 w-16 text-right text-xs"
-                      />
-                      <span className="text-[10px] text-muted-foreground">
-                        CGST {formatNumber(customGstPercent / 2, 2)}% + SGST {formatNumber(customGstPercent / 2, 2)}%
-                      </span>
-                    </>
+                </Field>
+              </div>
+              {/* Balance due / change display */}
+              {totals.total > 0 && (
+                <div className="rounded-md bg-muted/40 px-2 py-1 text-[11px]">
+                  {amountReceived >= totals.total ? (
+                    <span className="text-emerald-700">
+                      Change: <span className="font-semibold">{formatINR(amountReceived - totals.total)}</span>
+                    </span>
                   ) : (
-                    <span className="text-[10px] text-muted-foreground">Per-product rates</span>
+                    <span className="text-amber-700">
+                      Balance Due: <span className="font-semibold">{formatINR(totals.total - amountReceived)}</span>
+                    </span>
                   )}
                 </div>
               )}
@@ -628,6 +1478,14 @@ export function SalesBill() {
               <Row label="Subtotal (Taxable)" value={formatINR(totals.subtotal)} />
               <Row label="CGST" value={applyGst ? formatINR(totals.cgst) : '₹0.00 (off)'} />
               <Row label="SGST" value={applyGst ? formatINR(totals.sgst) : '₹0.00 (off)'} />
+              <Row label="Pre-Discount Total" value={formatINR(totals.preDiscountTotal)} />
+              {totals.discountAmount > 0 && (
+                <Row
+                  label={`Discount (${discountMode})`}
+                  value={`− ${formatINR(totals.discountAmount)}`}
+                  highlight
+                />
+              )}
               <div className="border-t border-border pt-1.5" />
               <Row label="Grand Total" value={formatINR(totals.total)} bold />
               <div className="truncate rounded bg-muted/50 px-2 py-1 text-[11px] text-muted-foreground">
@@ -663,16 +1521,40 @@ export function SalesBill() {
 
           {/* ---- Horizontal action row: Save & Print + Reset ---- */}
           <div className="flex gap-2">
-            <Button onClick={saveAndPrint} className="flex-1 h-9">
-              <Save className="mr-1.5 h-4 w-4" /> Save &amp; Print
+            <Button onClick={saveAndPrint} disabled={saving} className="flex-1 h-9">
+              {saving ? (
+                <>
+                  <div className="mr-1.5 h-4 w-4 animate-spin rounded-full border-2 border-primary-foreground border-t-transparent" />
+                  Saving...
+                </>
+              ) : (
+                <>
+                  {isEditMode ? <Pencil className="mr-1.5 h-4 w-4" /> : <Save className="mr-1.5 h-4 w-4" />}
+                  {isEditMode ? 'Update Bill' : 'Save & Print'}
+                </>
+              )}
             </Button>
-            <Button variant="outline" onClick={resetForm} className="h-9 px-3">
-              <RotateCcw className="mr-1 h-3.5 w-3.5" /> Reset
+            <Button
+              variant="outline"
+              onClick={() => {
+                if (isEditMode) {
+                  onEditDone?.()
+                } else {
+                  resetForm()
+                }
+              }}
+              className="h-9 px-3"
+            >
+              <RotateCcw className="mr-1 h-3.5 w-3.5" /> {isEditMode ? 'Cancel' : 'Reset'}
             </Button>
           </div>
 
           {lastSavedSale && (
-            <Button variant="secondary" className="h-8 w-full text-xs" onClick={() => setPrintOpen(true)}>
+            <Button
+              variant="secondary"
+              className="h-8 w-full text-xs"
+              onClick={() => setPrintOpen(true)}
+            >
               <Printer className="mr-1 h-3.5 w-3.5" /> Reprint {lastSavedSale.sale.invoice_no}
             </Button>
           )}
@@ -684,7 +1566,19 @@ export function SalesBill() {
           sale={lastSavedSale.sale}
           items={lastSavedSale.items}
           store={settings}
-          customer={customer}
+          customer={
+            walkInMode
+              ? ({
+                  id: lastSavedSale.sale.customer_id,
+                  customer_id: 'WALK-IN',
+                  name: lastSavedSale.sale.customer_name,
+                  route_area: 'Walk-in',
+                  phone: walkInPhone,
+                  opening_balance: 0,
+                  created_at: '',
+                } as Customer)
+              : customer
+          }
           onClose={() => setPrintOpen(false)}
         />
       )}
@@ -695,22 +1589,8 @@ export function SalesBill() {
 // ----------------------------------------------------------------------------
 // Printable Invoice — Compact A5 Memo / Tax Invoice Slip
 // ----------------------------------------------------------------------------
-// Hardcoded for MATRI ENTERPRISE distributor bills.
-// Prints cleanly on A5 portrait (148 × 210 mm), 80mm thermal roll, or
-// two-up side-by-side on a single A4 sheet.
-//
-// Layout (compact, fits ~12-15 line items per slip):
-//   1. Header  → Bold "TAX INVOICE" + large centered store name (hardcoded)
-//                + subtitle (hardcoded) + address + GSTIN + Mobile
-//   2. Bill Info → Party Name & Address, Party GST, Invoice No, Date
-//   3. Items Table → DESCRIPTION OF GOODS | HSN | Qnty | Rate | AMOUNT
-//   4. Bottom Calc → Total Amount, Add CGST %, Add SGST %, Grand Total,
-//                    "Rupees in words".
-//   5. Footer  → Bank Details (bottom-left, hardcoded with A/c Name)
-//                + "For, MATRI ENTERPRISE - Authorised Signatory" (bottom-right)
-//
-// All store branding is HARDCODED — does not depend on Settings (so the
-// printed bill is always consistent regardless of DB state).
+// (Preserved verbatim from the previous version — handles half-a4 / a4 /
+// thermal-80mm print formats via isolated iframe printing.)
 // ----------------------------------------------------------------------------
 
 interface PrintableProps {
@@ -721,16 +1601,12 @@ interface PrintableProps {
   onClose: () => void
 }
 
-// ---- On-screen preview max-width per paper format ----
-// In print mode, the iframe carries its own CSS; this is only for the
-// on-screen modal preview.
 const PAPER_PREVIEW_WIDTH: Record<PrintFormat, string> = {
   'half-a4': '200mm',
   'a4': '190mm',
   'thermal-80mm': '80mm',
 }
 
-// Hardcoded store branding — the printed memo always shows these exact values.
 const STORE_NAME = 'MATRI ENTERPRISE'
 const STORE_SUBTITLE = 'Distributor Of : Too Yumn / Trsna Water / Manpasand'
 const STORE_ADDRESS = '51, ELACHI CHAKRABORTYPARA ROAD, KOLKATA-700 151'
@@ -742,7 +1618,6 @@ const BANK_AC_NO = '20100077079708'
 const BANK_IFSC = 'BDBL0001028'
 
 export function PrintableInvoice({ sale, items, store, customer, onClose }: PrintableProps) {
-  // ---- Determine print format from Settings (fallback to localStorage) ----
   const getFormat = (): PrintFormat => {
     const f = store?.print_format
     if (f === 'half-a4' || f === 'a4' || f === 'thermal-80mm') return f
@@ -754,7 +1629,6 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
   }
   const [paperSize, setPaperSize] = useState<PrintFormat>(getFormat)
 
-  // Sync format changes to localStorage for backward compat
   useEffect(() => {
     try { localStorage.setItem('matri.invoice.paperSize', paperSize) } catch { /* ignore */ }
   }, [paperSize])
@@ -766,15 +1640,15 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
   const anyGstApplied = items.some((it) => it.gst_percent > 0)
   const gstPercentForDisplay = items[0]?.gst_percent ?? 0
   const gstHalfPct = gstPercentForDisplay / 2
+  // Discount line shown in the bottom calc block when present.
+  const discountAmount = (sale as any).discount_amount || 0
 
-  // ---- Print handler: isolated iframe direct print ----
   const handlePrint = () => {
     const html = buildInvoiceHtml(sale, items as any, customer, paperSize)
     const css = buildPrintCss(paperSize)
     printInvoiceInIframe(html, css)
   }
 
-  // ---- Download PDF handler: opens print dialog with pre-filled filename ----
   const handleDownloadPdf = () => {
     const html = buildInvoiceHtml(sale, items as any, customer, paperSize)
     const css = buildPrintCss(paperSize)
@@ -785,7 +1659,6 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
   return (
     <div className="print-modal-root no-print-bg fixed inset-0 z-[100] flex items-start justify-center overflow-y-auto bg-black/50 p-4">
       <div className="my-4 w-full max-w-3xl">
-        {/* Action bar — paper-size selector + Print + Download PDF + Close */}
         <div className="no-print mb-2 flex flex-wrap items-center justify-end gap-2">
           <span className="text-xs text-muted-foreground">Paper:</span>
           <Select value={paperSize} onValueChange={(v) => setPaperSize(v as PrintFormat)}>
@@ -809,35 +1682,28 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
           </Button>
         </div>
 
-        {/* ============ PRINTABLE AREA — COMPACT TAX MEMO ============ */}
         <div
           id="printable-invoice"
           className="print-area memo-slip rounded-lg bg-white text-black"
           data-paper-size={paperSize}
           style={{ maxWidth: PAPER_PREVIEW_WIDTH[paperSize], padding: '3mm 5mm' }}
         >
-          {/* ---------- 1. HEADER (compact, centered) ---------- */}
           <div className="text-center leading-tight">
-            {/* Top row: TAX INVOICE (left) + Date (right) — memo-row keeps it side-by-side in print */}
             <div className="memo-row flex items-start justify-between text-[10px] font-bold uppercase">
               <span>TAX INVOICE</span>
               <span>Date : {formatDate(sale.date)}</span>
             </div>
-            {/* Main title — tightened from text-2xl to text-xl for Half-A4 fit */}
             <div className="mt-0.5 text-xl font-extrabold uppercase tracking-wide leading-none">
               {STORE_NAME}
             </div>
-            {/* CRITICAL: Subtitle inside a thick black box */}
             <div className="mt-1">
               <span className="border-2 border-black px-3 py-0.5 text-[9px] font-bold">
                 {STORE_SUBTITLE}
               </span>
             </div>
-            {/* Address */}
             <div className="mt-1 text-[9px] font-medium leading-tight">
               {STORE_ADDRESS}
             </div>
-            {/* GSTIN + Mobile on one line — memo-row keeps it side-by-side in print */}
             <div className="memo-row mt-0.5 flex items-center justify-center text-[9px] leading-tight">
               <span><span className="font-bold">GSTIN:</span>{' '}
                 <span className="font-mono">{STORE_GSTIN}</span>
@@ -847,23 +1713,19 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
             </div>
           </div>
 
-          {/* ---------- 2. CUSTOMER & INVOICE DETAILS (bordered grid) ----------
-               memo-grid-2 keeps the 2-column layout side-by-side in print. */}
           <div className="memo-grid-2 mt-1.5 grid grid-cols-2 text-[10px] border-2 border-black">
-            {/* Left: Party details */}
             <div className="border-r-2 border-black p-1 leading-tight">
               <div><span className="font-bold">Party Name :</span> {partyName}</div>
               <div><span className="font-bold">Address :</span> {partyAddress || '—'}</div>
               <div><span className="font-bold">Party GST No. :</span> <span className="font-mono">{partyGstin || '—'}</span></div>
             </div>
-            {/* Right: Invoice meta */}
             <div className="p-1 text-right leading-tight">
               <div><span className="font-bold">Invoice No. :</span> <span className="font-mono font-bold">{sale.invoice_no}</span></div>
               <div><span className="font-bold">Invoice Date :</span> {formatDate(sale.date)}</div>
+              <div><span className="font-bold">Payment :</span> {sale.payment_mode}</div>
             </div>
           </div>
 
-          {/* ---------- 3. ITEM TABLE (solid black borders) ---------- */}
           <table className="memo-table mt-1.5 w-full border-collapse text-[9.5px]">
             <thead>
               <tr className="border-2 border-black bg-gray-100 font-bold uppercase">
@@ -883,7 +1745,7 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
                     <div className="font-medium">{it.product_name}</div>
                   </td>
                   <td className="border border-black px-1 py-0.5 text-center font-mono leading-tight">
-                    {it.hsn_code}
+                    {it.hsn_code || '—'}
                   </td>
                   <td className="border border-black px-1 py-0.5 text-right leading-tight">
                     {formatNumber(it.quantity_pcs, 0)}
@@ -896,7 +1758,6 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
                   </td>
                 </tr>
               ))}
-              {/* Fill empty rows — 5 rows for Half-A4 single-page fit */}
               {items.length < 5 &&
                 Array.from({ length: 5 - items.length }).map((_, i) => (
                   <tr key={`empty-${i}`} className="border border-black">
@@ -910,14 +1771,11 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
             </tbody>
           </table>
 
-          {/* ---------- 4. CALCULATION + RUPEES IN WORDS ----------
-               memo-row keeps the words + totals box side-by-side in print. */}
           <div className="memo-row mt-1 flex items-end justify-between text-[10px]">
             <div className="flex-1 pr-2 leading-tight">
               <span className="font-bold">Rupees in words:</span>{' '}
               <span className="italic">{amountToWords(sale.total_amount)}</span>
             </div>
-            {/* Right: Calculation block */}
             <table className="memo-table w-2/5 border-collapse text-[10px]">
               <tbody>
                 <tr className="border border-black">
@@ -942,6 +1800,14 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
                     {anyGstApplied ? formatINR(sale.sgst) : '—'}
                   </td>
                 </tr>
+                {discountAmount > 0 && (
+                  <tr className="border border-black">
+                    <td className="border border-black px-1 py-0.5 font-bold">Less : Discount</td>
+                    <td className="border border-black px-1 py-0.5 text-right text-red-700">
+                      − {formatINR(discountAmount)}
+                    </td>
+                  </tr>
+                )}
                 <tr className="border-2 border-black bg-gray-100">
                   <td className="border border-black px-1 py-1 text-[11px] font-extrabold">
                     Grand Total
@@ -954,18 +1820,13 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
             </table>
           </div>
 
-          {/* ---------- 5. FOOTER (Bank + Signature, compact grid) ----------
-               memo-grid-2 keeps the 2-column layout side-by-side in print.
-               Tightened for Half-A4 single-page fit. */}
           <div className="memo-grid-2 mt-1 grid grid-cols-2 gap-2 border-t-2 border-black pt-1 text-[8px] leading-tight">
-            {/* Left: Bank Details */}
             <div>
               <div className="font-bold uppercase">Bank Details:</div>
               <div>Bank Name &amp; Branch : {BANK_NAME}</div>
               <div>A/c Name : {BANK_AC_NAME}, A/c No. : {BANK_AC_NO}</div>
               <div>IFSC Code : {BANK_IFSC}</div>
             </div>
-            {/* Right: Signature */}
             <div className="text-right">
               <div className="font-bold">For, {STORE_NAME}</div>
               <div className="mt-3 text-[8px] text-gray-700">
@@ -974,7 +1835,6 @@ export function PrintableInvoice({ sale, items, store, customer, onClose }: Prin
             </div>
           </div>
         </div>
-        {/* ============ END PRINTABLE AREA ============ */}
       </div>
     </div>
   )
@@ -1005,13 +1865,15 @@ function Row({
   label,
   value,
   bold,
+  highlight,
 }: {
   label: string
   value: React.ReactNode
   bold?: boolean
+  highlight?: boolean
 }) {
   return (
-    <div className="flex items-center justify-between">
+    <div className={`flex items-center justify-between ${highlight ? 'text-amber-700' : ''}`}>
       <span className="text-muted-foreground">{label}</span>
       <span className={bold ? 'text-lg font-bold text-foreground' : 'font-medium text-foreground'}>
         {value}

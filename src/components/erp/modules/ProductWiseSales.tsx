@@ -293,6 +293,11 @@ export function ProductWiseSales() {
     // the same filter to returns.
     const productPassesFilter = new Map<number, boolean>()
     for (const si of monthFilteredItems) {
+      // Skip ad-hoc / unlisted items (no product_id) — they have no Product
+      // Master row so they cannot be aggregated by product. They're already
+      // captured in the invoice totals; just excluded from this per-product
+      // breakdown view.
+      if (si.product_id == null) continue
       const product = productMap.get(si.product_id)
       if (!product) continue
       // Company filter (normalized trim+toLowerCase comparison)

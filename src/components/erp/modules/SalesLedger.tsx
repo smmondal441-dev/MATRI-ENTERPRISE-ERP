@@ -106,7 +106,7 @@ function currentMonthKey(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
 }
 
-export function SalesLedger() {
+export function SalesLedger({ onEditSale }: { onEditSale?: (saleId: number) => void } = {}) {
   const sales = useSales()
   const customers = useCustomers()
   const allSaleItems = useAllSaleItems() // non-deleted only
@@ -336,9 +336,17 @@ export function SalesLedger() {
     downloadInvoicePdf(html, css, `${s.invoice_no}_${partyName}`)
   }
 
-  // Upgrade 2 — open the Edit dialog for a sale
+  // Upgrade 2 — open the Edit dialog for a sale.
+  // When the parent provides `onEditSale` (Universal Editable Bill mode),
+  // navigate to SalesBill.tsx with editSaleId. Otherwise fall back to the
+  // legacy SaleEditDialog (kept for any callers that don't wire up the
+  // navigation callback).
   const edit = (s: Sale) => {
     if (s.id == null) return
+    if (onEditSale) {
+      onEditSale(s.id)
+      return
+    }
     setEditSaleId(s.id)
     setEditOpen(true)
   }
@@ -909,7 +917,15 @@ export function SalesLedger() {
       {printSale && (
         <PrintableInvoice
           sale={printSale.sale}
-          items={printSale.items}
+          // Coerce SaleItem[] → SaleDraftItem[] for the printable component.
+          // The two types differ only in product_id optionality
+          // (SaleItem.product_id?: number vs SaleDraftItem.product_id: number | null)
+          // which is purely a TypeScript-level distinction; the runtime shape
+          // is identical.
+          items={printSale.items.map((it) => ({
+            ...it,
+            product_id: it.product_id ?? null,
+          })) as any}
           store={settings}
           customer={(customers ?? []).find(
             (c) => String(c.id) === String(printSale.sale.customer_id)

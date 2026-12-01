@@ -94,6 +94,14 @@ export default function Home() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [booted, setBooted] = useState(false)
 
+  // ---- Universal Editable Bill — edit-sale navigation state ----
+  // When the user clicks Edit on a saved invoice in SalesLedger, we set
+  // editSaleId and switch the active module to 'billing'. SalesBill loads
+  // the sale via SaleService.get(editSaleId) and saves via .update().
+  // On save (or Cancel), editSaleId is cleared and the user returns to the
+  // ledger (or stays on billing for a fresh new bill).
+  const [editSaleId, setEditSaleId] = useState<number | null>(null)
+
   // ---- Desktop sidebar collapse (Upgrade 1) ----
   // Persisted in localStorage so the user's preference survives page refresh.
   // Default: expanded (false). When collapsed, the sidebar slides out on
@@ -262,9 +270,24 @@ export default function Home() {
       case 'purchases':
         return <PurchaseEntry />
       case 'billing':
-        return <SalesBill />
+        return (
+          <SalesBill
+            editSaleId={editSaleId}
+            onEditDone={() => {
+              setEditSaleId(null)
+              setActive('sales-ledger')
+            }}
+          />
+        )
       case 'sales-ledger':
-        return <SalesLedger />
+        return (
+          <SalesLedger
+            onEditSale={(saleId) => {
+              setEditSaleId(saleId)
+              setActive('billing')
+            }}
+          />
+        )
       case 'collections':
         return <Collections />
       case 'inventory':
@@ -377,6 +400,13 @@ export default function Home() {
                     <li key={item.key}>
                       <button
                         onClick={() => {
+                          // Clear the edit-sale context when the user manually
+                          // navigates to the billing module via the sidebar —
+                          // clicking "Sales Bill (POS)" should start a fresh
+                          // new bill, not edit the previously-loaded invoice.
+                          if (item.key === 'billing') {
+                            setEditSaleId(null)
+                          }
                           setActive(item.key)
                           setSidebarOpen(false)
                         }}

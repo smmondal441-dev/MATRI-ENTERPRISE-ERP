@@ -116,7 +116,7 @@ export function SaleEditDialog({
   const [invoiceNo, setInvoiceNo] = useState('')
   const [date, setDate] = useState(todayISO())
   const [customerId, setCustomerId] = useState<string>('')
-  const [paymentMode, setPaymentMode] = useState<'Cash' | 'Credit'>('Cash')
+  const [paymentMode, setPaymentMode] = useState<'Cash' | 'Credit' | 'UPI'>('Cash')
   const [cart, setCart] = useState<EditCartLine[]>([])
   // GST control — mirrors SalesBill's manual GST switch (v6).
   const [applyGst, setApplyGst] = useState(true)
