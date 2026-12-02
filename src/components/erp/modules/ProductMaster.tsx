@@ -52,6 +52,7 @@ import {
   AlertTriangle,
   Scale,
   WandSparkles,
+  FileSpreadsheet,
 } from 'lucide-react'
 import type { Product } from '@/lib/db/dexie'
 import {
@@ -65,6 +66,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog'
+import { useConfirm } from '@/components/erp/ConfirmDialog'
 
 const UNITS_OUTER = ['Bag', 'Peti', 'Carton', 'Box', 'Case', 'Tray']
 const UNITS_BASE = ['Pcs', 'Gm', 'Kg', 'Ml', 'Ltr']
@@ -113,9 +115,10 @@ const EMPTY: FormState = {
   opening_stock_pcs: 0,
 }
 
-export function ProductMaster() {
+export function ProductMaster({ onOpenRateList }: { onOpenRateList?: () => void } = {}) {
   const products = useProducts()
   const { toast } = useToast()
+  const confirm = useConfirm()
   const [open, setOpen] = useState(false)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [form, setForm] = useState<FormState>(EMPTY)
@@ -257,7 +260,17 @@ export function ProductMaster() {
   }
 
   const remove = async (p: Product) => {
-    if (!confirm(`Delete product "${p.name}"? This cannot be undone.`)) return
+    // Non-blocking confirm dialog (replaces window.confirm).
+    const ok = await confirm({
+      title: `Delete product "${p.name}"?`,
+      description:
+        'This soft-deletes the product and moves it to the Recycle Bin. ' +
+        'Historical sales / purchases that reference this product keep their ' +
+        'snapshots intact. Restore from the Recycle Bin to bring it back.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    })
+    if (!ok) return
     try {
       await ProductService.remove(p.id!)
       toast({ title: 'Product deleted', description: p.name })
@@ -312,6 +325,17 @@ export function ProductMaster() {
         description="Maintain SKUs, unit hierarchy (Outer → Base), GST, and pricing."
         actions={
           <div className="flex items-center gap-2">
+            {/* ---- Rate List (1-click printable + CSV) ----
+                Opens the rate-list modal mounted at the app root (page.tsx).
+                The modal supports Market / Retailer mode (hides purchase rate
+                + stock) and Internal Office mode (includes them). */}
+            <Button
+              variant="outline"
+              onClick={() => onOpenRateList?.()}
+              title="Generate a printable / downloadable product rate list"
+            >
+              <FileSpreadsheet className="mr-1 h-4 w-4" /> Rate List
+            </Button>
             <AlertDialog>
               <AlertDialogTrigger asChild>
                 <Button
@@ -393,7 +417,7 @@ export function ProductMaster() {
           ) : (
             <div className="scrollbar-thin overflow-x-auto rounded-md border border-border">
               <Table>
-                <TableHeader>
+                <TableHeader className="sticky top-0 z-10 bg-card">
                   <TableRow>
                     <TableHead>SKU</TableHead>
                     <TableHead>Company</TableHead>

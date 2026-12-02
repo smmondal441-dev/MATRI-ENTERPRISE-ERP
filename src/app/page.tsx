@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useCallback } from 'react'
 import { BackupService, SaleService } from '@/lib/services/repository'
 import { pullFromServer, isDataStale } from '@/lib/services/sync'
 import type { LucideIcon } from 'lucide-react'
@@ -24,6 +24,10 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PackageSearch,
+  ClipboardList,
+  FileSpreadsheet,
+  Plus,
+  Search,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
@@ -44,6 +48,11 @@ import { Damages } from '@/components/erp/modules/Damages'
 import { StockReturns } from '@/components/erp/modules/StockReturns'
 import { SyncStatusBadge } from '@/components/erp/SyncStatusBadge'
 import { RecycleBin } from '@/components/erp/modules/RecycleBin'
+import { GodownPickList } from '@/components/erp/modules/GodownPickList'
+import { RateList } from '@/components/erp/modules/RateList'
+import { CommandPalette } from '@/components/erp/CommandPalette'
+import { ConfirmDialogProvider } from '@/components/erp/ConfirmDialog'
+import { useProducts, useCustomers } from '@/lib/hooks/use-erp'
 
 export type ModuleKey =
   | 'dashboard'
@@ -102,6 +111,22 @@ export default function Home() {
   // ledger (or stays on billing for a fresh new bill).
   const [editSaleId, setEditSaleId] = useState<number | null>(null)
 
+  // ---- Godown Pick List + Rate List modals ----
+  // Mounted at the app root so they can be opened from the header quick-action
+  // bar OR from inside SalesLedger / ProductMaster OR from the Ctrl+K palette.
+  const [pickListOpen, setPickListOpen] = useState(false)
+  const [rateListOpen, setRateListOpen] = useState(false)
+  const [pickListInitialDate, setPickListInitialDate] = useState<string | undefined>(undefined)
+
+  // ---- Ctrl+K Command Palette ----
+  const [commandOpen, setCommandOpen] = useState(false)
+
+  // Live product + customer data for the command palette's search index.
+  // useLiveQuery hooks resolve once IndexedDB is ready; until then they're
+  // undefined and the palette just shows modules + quick actions.
+  const products = useProducts()
+  const customers = useCustomers()
+
   // ---- Desktop sidebar collapse (Upgrade 1) ----
   // Persisted in localStorage so the user's preference survives page refresh.
   // Default: expanded (false). When collapsed, the sidebar slides out on
@@ -130,6 +155,47 @@ export default function Home() {
       // Silently ignore — UI still works without persistence.
     }
   }, [sidebarCollapsed])
+
+  // ---- Global Ctrl+K / Cmd+K hotkey → open the Command Palette ----
+  // Registered at the document level so it works in any module. We swallow
+  // the default browser behavior (Ctrl+K often opens a quick-search bar in
+  // Chromium-based browsers) so our palette gets the keystroke cleanly.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCommandOpen((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  // ---- Quick-action handler (used by the header pills AND the palette) ----
+  const onQuickAction = useCallback(
+    (action: 'godown-pick-list' | 'rate-list' | 'sales-bill' | 'purchase' | 'collection') => {
+      switch (action) {
+        case 'godown-pick-list':
+          setPickListInitialDate(undefined)
+          setPickListOpen(true)
+          break
+        case 'rate-list':
+          setRateListOpen(true)
+          break
+        case 'sales-bill':
+          setEditSaleId(null)
+          setActive('billing')
+          break
+        case 'purchase':
+          setActive('purchases')
+          break
+        case 'collection':
+          setActive('collections')
+          break
+      }
+    },
+    []
+  )
 
   useEffect(() => {
     ;(async () => {
@@ -259,12 +325,19 @@ export default function Home() {
     return acc
   }, {})
 
+  // Handler that opens the Godown Pick List with a date pre-filled (called
+  // from SalesLedger's "Godown Pick List" button — passes the active DSR date).
+  const openPickListFromDate = useCallback((date?: string) => {
+    setPickListInitialDate(date)
+    setPickListOpen(true)
+  }, [])
+
   const renderModule = () => {
     switch (active) {
       case 'dashboard':
         return <Dashboard onNavigate={setActive} />
       case 'products':
-        return <ProductMaster />
+        return <ProductMaster onOpenRateList={() => setRateListOpen(true)} />
       case 'customers':
         return <CustomerMaster />
       case 'purchases':
@@ -286,6 +359,7 @@ export default function Home() {
               setEditSaleId(saleId)
               setActive('billing')
             }}
+            onOpenPickList={openPickListFromDate}
           />
         )
       case 'collections':
@@ -325,6 +399,7 @@ export default function Home() {
   }
 
   return (
+    <ConfirmDialogProvider>
     <div className="flex min-h-screen bg-background">
       {/* ---------- Sidebar ---------- */}
       {/*
@@ -473,6 +548,57 @@ export default function Home() {
             </p>
           </div>
           <div className="ml-auto flex items-center gap-2">
+            {/* ---- Quick-action pills (compact, hidden on small screens) ---- */}
+            <div className="hidden xl:flex items-center gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 px-2.5 text-xs"
+                onClick={() => onQuickAction('sales-bill')}
+                title="Open Sales Bill (POS)"
+              >
+                <Plus className="mr-1 h-3 w-3" /> Sales Bill
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 px-2.5 text-xs"
+                onClick={() => onQuickAction('purchase')}
+                title="Open Purchase Entry"
+              >
+                <Plus className="mr-1 h-3 w-3" /> Purchase
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 px-2.5 text-xs"
+                onClick={() => onQuickAction('collection')}
+                title="Open Collection & Dues"
+              >
+                <Plus className="mr-1 h-3 w-3" /> Collection
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 px-2.5 text-xs"
+                onClick={() => onQuickAction('godown-pick-list')}
+                title="Open Godown Pick List / Load Sheet"
+              >
+                <ClipboardList className="mr-1 h-3 w-3" /> Pick List
+              </Button>
+            </div>
+            {/* ---- Ctrl+K Command Palette trigger ---- */}
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 px-2.5 text-xs"
+              onClick={() => setCommandOpen(true)}
+              title="Open Command Palette (Ctrl+K)"
+            >
+              <Search className="mr-1 h-3 w-3" />
+              <span className="hidden sm:inline">Search</span>
+              <kbd className="ml-1.5 hidden rounded bg-muted px-1 py-0.5 text-[10px] font-mono sm:inline">⌘K</kbd>
+            </Button>
             <SyncStatusBadge />
           </div>
         </header>
@@ -494,6 +620,29 @@ export default function Home() {
           </div>
         </main>
       </div>
+
+      {/* ---- App-root modals (mounted once so they can open from anywhere) ---- */}
+      <CommandPalette
+        open={commandOpen}
+        onOpenChange={setCommandOpen}
+        onNavigate={(key) => {
+          if (key === 'billing') setEditSaleId(null)
+          setActive(key)
+        }}
+        onQuickAction={onQuickAction}
+        customers={customers}
+        products={products}
+      />
+      <GodownPickList
+        open={pickListOpen}
+        onOpenChange={setPickListOpen}
+        initialDate={pickListInitialDate}
+      />
+      <RateList
+        open={rateListOpen}
+        onOpenChange={setRateListOpen}
+      />
     </div>
+    </ConfirmDialogProvider>
   )
 }

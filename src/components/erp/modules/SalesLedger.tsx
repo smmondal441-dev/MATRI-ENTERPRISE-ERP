@@ -52,6 +52,7 @@ import { useToast } from '@/hooks/use-toast'
 import { PrintableDSR } from '@/components/erp/PrintableDSR'
 import { SaleEditDialog } from '@/components/erp/modules/SaleEditDialog'
 import { PrintableInvoice } from '@/components/erp/modules/SalesBill'
+import { useConfirm } from '@/components/erp/ConfirmDialog'
 import {
   buildInvoiceHtml,
   buildPrintCss,
@@ -73,6 +74,7 @@ import {
   RefreshCw,
   FileDown,
   X,
+  ClipboardList,
 } from 'lucide-react'
 import type { Sale, SaleItem, Product } from '@/lib/db/dexie'
 
@@ -106,13 +108,20 @@ function currentMonthKey(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
 }
 
-export function SalesLedger({ onEditSale }: { onEditSale?: (saleId: number) => void } = {}) {
+export function SalesLedger({
+  onEditSale,
+  onOpenPickList,
+}: {
+  onEditSale?: (saleId: number) => void
+  onOpenPickList?: (date?: string) => void
+} = {}) {
   const sales = useSales()
   const customers = useCustomers()
   const allSaleItems = useAllSaleItems() // non-deleted only
   const products = useProducts() // non-deleted only
   const settings = useSettings()
   const { toast } = useToast()
+  const confirm = useConfirm()
   const [search, setSearch] = useState('')
   const [mode, setMode] = useState<'All' | 'Cash' | 'Credit'>('All')
   const [fromDate, setFromDate] = useState('')
@@ -285,7 +294,18 @@ export function SalesLedger({ onEditSale }: { onEditSale?: (saleId: number) => v
   }
 
   const removeSale = async (s: Sale) => {
-    if (!confirm(`Delete invoice ${s.invoice_no}? This will NOT auto-restore stock.`)) return
+    // Non-blocking confirm dialog (replaces window.confirm). Returns true on
+    // Confirm, false on Cancel / Esc / outside-click.
+    const ok = await confirm({
+      title: `Delete invoice ${s.invoice_no}?`,
+      description:
+        'This soft-deletes the invoice and moves it to the Recycle Bin. ' +
+        'Stock is NOT auto-restored — restore from the Recycle Bin to bring ' +
+        'the sale (and its stock deductions) back.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    })
+    if (!ok) return
     await SaleService.remove(s.id!)
     toast({ title: 'Invoice deleted', description: s.invoice_no })
   }
@@ -528,6 +548,19 @@ export function SalesLedger({ onEditSale }: { onEditSale?: (saleId: number) => v
               >
                 <Printer className="mr-1 h-3.5 w-3.5" /> Print DSR
               </Button>
+              {/* ---- Godown Pick List (Load Sheet) ----
+                  Opens the consolidated item-wise pick list pre-filtered to
+                  the active DSR date. The modal itself is mounted at the app
+                  root (page.tsx) so it can also be opened from the header
+                  quick-action bar / Ctrl+K palette. */}
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => onOpenPickList?.(dsrDate)}
+                title="Open the Godown Pick List / Load Sheet (consolidated item-wise pick list for van loading)"
+              >
+                <ClipboardList className="mr-1 h-3.5 w-3.5" /> Godown Pick List
+              </Button>
             </div>
             <Button variant="outline" onClick={exportCsv}>
               <Download className="mr-1 h-4 w-4" /> Export CSV
@@ -691,7 +724,7 @@ export function SalesLedger({ onEditSale }: { onEditSale?: (saleId: number) => v
           ) : (
             <div className="scrollbar-thin overflow-x-auto rounded-md border border-border">
               <Table>
-                <TableHeader>
+                <TableHeader className="sticky top-0 z-10 bg-card">
                   <TableRow>
                     <TableHead>Date</TableHead>
                     <TableHead>Invoice</TableHead>

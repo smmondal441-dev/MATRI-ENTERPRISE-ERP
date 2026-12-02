@@ -116,6 +116,7 @@ import {
   Pencil,
 } from 'lucide-react'
 import type { Product, Sale, Customer } from '@/lib/db/dexie'
+import { useEnterNavigation } from '@/hooks/use-enter-navigation'
 
 // ----------------------------------------------------------------------------
 // Constants
@@ -213,6 +214,24 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
   const customers = useCustomers()
   const settings = useSettings()
   const { toast } = useToast()
+
+  // ---- Enter-key navigation + Ctrl+Enter save ----
+  // Enter advances focus through the billing fields; Ctrl+Enter (or Cmd+Enter)
+  // saves + prints from anywhere. The hook is scoped to the form via the
+  // data-enter-scope attribute on the wrapper div below.
+  const { onKeyDown: onEnterKeyDown } = useEnterNavigation({
+    onSubmit: () => { void saveAndPrint() },
+  })
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault()
+        void saveAndPrint()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   // ---- Header state ----
   const [invoiceNo, setInvoiceNo] = useState('')
@@ -877,13 +896,13 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" data-enter-scope onKeyDown={onEnterKeyDown}>
       <PageHeader
         title={isEditMode ? `Edit Invoice · ${invoiceNo}` : 'Sales Bill (POS / Billing)'}
         description={
           isEditMode
-            ? 'Every field is editable. Saving reverses old stock and applies new stock atomically.'
-            : 'Add products or custom items, see live profit & GST, then save & print invoice.'
+            ? 'Every field is editable. Saving reverses old stock and applies new stock atomically. Press Enter to move between fields, Ctrl+Enter to save.'
+            : 'Add products or custom items, see live profit & GST, then save & print invoice. Press Enter to move between fields, Ctrl+Enter to save.'
         }
       />
 

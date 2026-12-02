@@ -16,7 +16,7 @@
 //   - Loose: shows a single "Qty (Kg/Gm)" input (bag_qty forced to 0)
 // ============================================================================
 
-import { useState, useMemo, useRef } from 'react'
+import { useState, useMemo, useRef, useCallback, useEffect } from 'react'
 import { useProducts, usePurchases } from '@/lib/hooks/use-erp'
 import {
   PurchaseService,
@@ -90,6 +90,8 @@ import {
   Video,
   VideoOff,
 } from 'lucide-react'
+import { useEnterNavigation } from '@/hooks/use-enter-navigation'
+import { useConfirm } from '@/components/erp/ConfirmDialog'
 
 // ---- Cart line interface ----
 // Each line = one product in the vendor invoice cart. qty is captured as
@@ -111,6 +113,28 @@ export function PurchaseEntry() {
   const products = useProducts()
   const purchases = usePurchases()
   const { toast } = useToast()
+  const confirm = useConfirm()
+
+  // ---- Enter-key navigation + Ctrl+Enter save ----
+  // Enter inside any input/select advances focus to the next field; on the
+  // last field it triggers saveInvoice(). Ctrl+Enter (or Cmd+Enter) saves
+  // from anywhere in the form. The hook is scoped to the form via the
+  // data-enter-scope attribute on the wrapper div below.
+  const { onKeyDown: onEnterKeyDown } = useEnterNavigation({
+    onSubmit: () => { void saveInvoice() },
+  })
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault()
+        void saveInvoice()
+      }
+    }
+    // Bind on window so Ctrl+Enter works even when focus is on a Combobox
+    // trigger or outside the form's enter-scope.
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   // ---- Shared invoice header (master section) ----
   const [date, setDate] = useState(todayISO())
@@ -605,10 +629,13 @@ export function PurchaseEntry() {
     // Soft warning for missing MFG/Expiry on lines (FEFO depends on these)
     const missingDates = cart.filter((l) => !l.mfgDate || !l.expiryDate)
     if (missingDates.length > 0) {
-      const proceed = confirm(
-        `${missingDates.length} of ${cart.length} item(s) are missing MFG or Expiry date. ` +
-          'Inventory FEFO / near-expiry alerts depend on these dates. Save anyway?'
-      )
+      const proceed = await confirm({
+        title: 'Missing MFG / Expiry date',
+        description:
+          `${missingDates.length} of ${cart.length} item(s) are missing MFG or Expiry date. ` +
+          'Inventory FEFO / near-expiry alerts depend on these dates. Save anyway?',
+        confirmLabel: 'Save anyway',
+      })
       if (!proceed) return
     }
     try {
@@ -634,7 +661,14 @@ export function PurchaseEntry() {
   }
 
   const removePurchase = async (id: number, bill: string) => {
-    if (!confirm(`Delete purchase entry ${bill}? Stock will be reverted.`)) return
+    // Non-blocking confirm dialog (replaces window.confirm).
+    const ok = await confirm({
+      title: `Delete purchase entry ${bill}?`,
+      description: 'Stock will be reverted and the entry soft-deleted to the Recycle Bin.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    })
+    if (!ok) return
     await PurchaseService.remove(id)
     toast({ title: 'Purchase deleted', description: bill })
   }
@@ -818,10 +852,10 @@ export function PurchaseEntry() {
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" data-enter-scope onKeyDown={onEnterKeyDown}>
       <PageHeader
         title="Purchase Entry"
-        description="Record multi-item vendor invoices (lorry loads). Shared invoice header + per-item cart."
+        description="Record multi-item vendor invoices (lorry loads). Shared invoice header + per-item cart. Press Enter to move between fields, Ctrl+Enter to save."
         actions={
           <Button onClick={() => setScanOpen(true)}>
             <ScanIcon className="mr-1.5 h-4 w-4" /> Scan Bill / Rate List
