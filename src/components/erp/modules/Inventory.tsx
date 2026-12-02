@@ -1,9 +1,19 @@
 'use client'
 
 import { useState, useMemo, useEffect } from 'react'
-import { useInventory } from '@/lib/hooks/use-erp'
+import {
+  useInventory,
+  usePurchases,
+  useSales,
+  useAllSaleItems,
+  useDamages,
+  usePurchaseReturns,
+  useSalesReturns,
+  useSettings,
+} from '@/lib/hooks/use-erp'
 import {
   ProductService,
+  getPurchaseRatePerPiece,
   getPurchaseRatePerOuterUnit,
   getSellingRatePerOuterUnit,
   type InventoryRow,
@@ -15,6 +25,7 @@ import {
   todayISO,
   formatDate,
 } from '@/lib/utils/format'
+import { printInvoiceInIframe } from '@/lib/print/printUtils'
 import { PageHeader, EmptyState, TableSkeleton, SmartEmptyState } from '@/components/erp/EmptyState'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -54,52 +65,364 @@ import {
   Pencil,
   X,
   RefreshCw,
+  Printer,
+  CalendarDays,
 } from 'lucide-react'
 import type { Product } from '@/lib/db/dexie'
 
 // ----------------------------------------------------------------------------
-// Inventory · Real-time Stock Ledger
+// Inventory · Real-time Stock Ledger with Day-Wise Movement & PDF Reports
 // ----------------------------------------------------------------------------
 // Upgrades in this revision:
-//   - Filter-Wise Toolbar: real-time search (Product Name / SKU / HSN) plus
-//     dropdowns for Company / Brand, Category, Stock Status, and Type
-//     (Packaged vs Loose). A one-click "Clear Filters" button resets every
-//     dropdown + the search box. Top summary cards now reflect the FILTERED
-//     list (whatever is currently visible in the table).
-//   - Safe Quick Edit Modal: each row has an Edit button. The modal lets the
-//     user set the actual physical stock (Outer + Pcs for packaged, or a
-//     direct count for loose items) and refresh the per-Outer purchase &
-//     selling rates. The stock delta is applied to `opening_stock_pcs` (the
-//     live running balance) so historical purchases / sales / damages stay
-//     100% intact while the closing stock immediately matches the physical
-//     count. ProductService.update persists the patch, marks the row
-//     `isSynced = false` (queued for Turso push), and triggers background
-//     sync. The Dexie live query auto-refreshes the table.
+//   - Day-Wise / Date-Range Stock Movement: Date Filter Bar with quick presets
+//     (Today / Yesterday / This Month / All Time) + custom From/To date inputs.
+//     Backward-reconciled math computes each product's opening stock at
+//     fromDate and closing stock at toDate by reversing all post-period and
+//     in-period movements from the live closing balance.
+//   - New table columns: SKU | Product | Pack Size | Conv | Opening (Pcs) |
+//     Purchased (+) | Sold (-) | Dmg/Ret | Closing (Pcs) | Closing (Outer) |
+//     Stock Value (₹). Sticky header. Color-coded rows (red for negative
+//     closing, amber for zero closing).
+//   - 1-Click Print / Save PDF: A4 Landscape, company-grouped with subtotals,
+//     KPI summary strip, color-coded rows, footer with timestamp + signatory.
+//   - CSV export includes the day-wise columns.
 // ----------------------------------------------------------------------------
 
 type InvTab = 'all' | 'near-expiry' | 'expired' | 'damaged-stock'
-type StockStatusFilter = 'all' | 'in' | 'low' | 'out'
+type StockStatusFilter = 'all' | 'in' | 'low' | 'out' | 'negative'
 type TypeFilter = 'all' | 'packaged' | 'loose'
+type DatePreset = 'today' | 'yesterday' | 'this-month' | 'all-time' | 'custom'
 
 const LOW_STOCK_THRESHOLD = 10
 
+// ----------------------------------------------------------------------------
+// Day-wise movement row — extends InventoryRow with period + opening/closing
+// at the selected date range.
+// ----------------------------------------------------------------------------
+
+interface DayWiseRow extends InventoryRow {
+  // Movements strictly AFTER toDate (reversed from live to get closing@toDate)
+  post_purchased_pcs: number
+  post_sold_pcs: number
+  post_damaged_pcs: number // godown + store
+  post_purchase_returned_pcs: number
+  post_sales_returned_pcs: number // restock=true only
+  // Movements WITHIN [fromDate, toDate]
+  period_purchased_pcs: number
+  period_sold_pcs: number
+  period_damaged_pcs: number // godown + store
+  period_purchase_returned_pcs: number
+  period_sales_returned_pcs: number // restock=true only
+  // Computed backward-reconciled values
+  closing_at_to_date: number // = liveStockPcs - postPurchased + postSold + postDamaged + postPurRet - postSalesRet
+  opening_at_from_date: number // = closing_at_to_date - periodPurchased + periodSold + periodDamaged + periodPurRet - periodSalesRet
+  period_dmg_ret_pcs: number // = period_damaged_pcs + period_purchase_returned_pcs (display convenience)
+  stock_value: number // = closing_at_to_date * purchaseRatePerPiece
+  closing_outer: number // = pcsPerPeti > 1 ? Math.trunc(closing_at_to_date / pcsPerPeti) : 0
+  closing_loose_pcs: number // remainder after outer conversion
+}
+
 export function Inventory() {
   const inventory = useInventory()
+  const purchases = usePurchases()
+  const sales = useSales()
+  const allSaleItems = useAllSaleItems()
+  const damages = useDamages()
+  const purchaseReturns = usePurchaseReturns()
+  const salesReturns = useSalesReturns()
+  const settings = useSettings()
   const { toast } = useToast()
+
   const [search, setSearch] = useState('')
   const [tab, setTab] = useState<InvTab>('all')
-  // ---- New filter dropdowns ----
   const [companyFilter, setCompanyFilter] = useState<string>('all')
   const [categoryFilter, setCategoryFilter] = useState<string>('all')
   const [stockStatusFilter, setStockStatusFilter] =
     useState<StockStatusFilter>('all')
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all')
-  // ---- Quick Edit modal target ----
   const [editRow, setEditRow] = useState<InventoryRow | null>(null)
 
-  // ---- Auto-populated dropdown options (derived from existing products) ----
-  // Normalized with .trim() so trailing spaces don't create duplicate
-  // dropdown entries (e.g. "Manpasand" vs "Manpasand ").
+  // ---- Date filter state ----
+  const [datePreset, setDatePreset] = useState<DatePreset>('all-time')
+  const [fromDate, setFromDate] = useState<string>('')
+  const [toDate, setToDate] = useState<string>('')
+
+  // ---- Apply date preset → fromDate / toDate ----
+  useEffect(() => {
+    const today = todayISO()
+    const now = new Date()
+    const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+    switch (datePreset) {
+      case 'today':
+        setFromDate(today)
+        setToDate(today)
+        break
+      case 'yesterday': {
+        const y = new Date(now)
+        y.setDate(y.getDate() - 1)
+        const yStr = y.toISOString().slice(0, 10)
+        setFromDate(yStr)
+        setToDate(yStr)
+        break
+      }
+      case 'this-month':
+        setFromDate(`${ym}-01`)
+        setToDate(today)
+        break
+      case 'all-time':
+        setFromDate('')
+        setToDate('')
+        break
+      case 'custom':
+        // Don't override — user is typing custom dates
+        break
+    }
+  }, [datePreset])
+
+  const isAllTime = !fromDate && !toDate
+
+  // ---- Build lookup maps for fast date-range filtering ----
+  // Each map is keyed by productId (string) for O(1) lookup during the
+  // per-product movement calculation.
+  const purchasesByProduct = useMemo(() => {
+    const m = new Map<string, typeof purchases>()
+    if (!purchases) return m
+    for (const p of purchases) {
+      if (p.is_deleted) continue
+      const pid = String(p.product_id)
+      let arr = m.get(pid)
+      if (!arr) {
+        arr = []
+        m.set(pid, arr)
+      }
+      arr.push(p)
+    }
+    return m
+  }, [purchases])
+
+  const saleItemsByProduct = useMemo(() => {
+    const m = new Map<string, typeof allSaleItems>()
+    if (!allSaleItems) return m
+    for (const si of allSaleItems) {
+      if (si.product_id == null) continue
+      const pid = String(si.product_id)
+      let arr = m.get(pid)
+      if (!arr) {
+        arr = []
+        m.set(pid, arr)
+      }
+      arr.push(si)
+    }
+    return m
+  }, [allSaleItems])
+
+  const damagesByProduct = useMemo(() => {
+    const m = new Map<string, typeof damages>()
+    if (!damages) return m
+    for (const d of damages) {
+      const pid = String(d.product_id)
+      let arr = m.get(pid)
+      if (!arr) {
+        arr = []
+        m.set(pid, arr)
+      }
+      arr.push(d)
+    }
+    return m
+  }, [damages])
+
+  const purchaseReturnsByProduct = useMemo(() => {
+    const m = new Map<string, typeof purchaseReturns>()
+    if (!purchaseReturns) return m
+    for (const pr of purchaseReturns) {
+      const pid = String(pr.product_id)
+      let arr = m.get(pid)
+      if (!arr) {
+        arr = []
+        m.set(pid, arr)
+      }
+      arr.push(pr)
+    }
+    return m
+  }, [purchaseReturns])
+
+  const salesReturnsByProduct = useMemo(() => {
+    const m = new Map<string, typeof salesReturns>()
+    if (!salesReturns) return m
+    for (const sr of salesReturns) {
+      const pid = String(sr.product_id)
+      let arr = m.get(pid)
+      if (!arr) {
+        arr = []
+        m.set(pid, arr)
+      }
+      arr.push(sr)
+    }
+    return m
+  }, [salesReturns])
+
+  // ---- Sales date lookup: sale_id → sale.date ----
+  // sale_items don't carry their own date; we need the parent sale's date to
+  // bucket sold quantities by day for the day-wise movement analysis.
+  const salesDateMap = useMemo(() => {
+    const m = new Map<string, string>()
+    if (!sales) return m
+    for (const s of sales) {
+      if (s.id == null) continue
+      m.set(String(s.id), (s.date || '').slice(0, 10))
+    }
+    return m
+  }, [sales])
+
+  // ---- Compute day-wise rows with backward-reconciled math ----
+  // For each product:
+  //   liveStockPcs = product.opening_stock_pcs (the live running balance)
+  //
+  // When a date range [fromDate, toDate] is active (not All Time):
+  //   postPurchased   = sum(purchases where date > toDate)
+  //   postSold        = sum(sale_items where sale.date > toDate)
+  //   postDamaged     = sum(damages where date > toDate)  [godown + store]
+  //   postPurRet      = sum(purchase_returns where date > toDate)
+  //   postSalesRet    = sum(sales_returns where date > toDate AND restock=true)
+  //   closingAtToDate = liveStockPcs - postPurchased + postSold + postDamaged
+  //                              + postPurRet - postSalesRet
+  //
+  //   periodPurchased  = sum(purchases where fromDate <= date <= toDate)
+  //   periodSold       = sum(sale_items where fromDate <= sale.date <= toDate)
+  //   periodDamaged    = sum(damages where fromDate <= date <= toDate)
+  //   periodPurRet     = sum(purchase_returns where fromDate <= date <= toDate)
+  //   periodSalesRet   = sum(sales_returns where fromDate <= date <= toDate AND restock=true)
+  //   openingAtFromDate = closingAtToDate - periodPurchased + periodSold
+  //                              + periodDamaged + periodPurRet - periodSalesRet
+  //
+  // When All Time is selected, opening = 0 (or the product's seed), and
+  // closing = liveStockPcs. Period movements = the full cumulative totals
+  // (matching the existing InventoryRow fields).
+  const dayWiseRows: DayWiseRow[] = useMemo(() => {
+    if (!inventory) return []
+    return inventory.map((row) => {
+      const pid = String(row.product.id)
+      const cf = Number(row.product.conversion_factor) || 1
+      const liveStockPcs = row.product.opening_stock_pcs
+
+      // ---- Helper: in-range predicate ----
+      // dateStr is YYYY-MM-DD. Empty fromDate means "beginning of time";
+      // empty toDate means "end of time".
+      const inRange = (dateStr: string | undefined | null): boolean => {
+        if (!dateStr) return false
+        const d = dateStr.slice(0, 10)
+        if (fromDate && d < fromDate) return false
+        if (toDate && d > toDate) return false
+        return true
+      }
+      const afterRange = (dateStr: string | undefined | null): boolean => {
+        if (!dateStr || !toDate) return false
+        return dateStr.slice(0, 10) > toDate
+      }
+
+      // ---- Post-period movements (strictly after toDate) ----
+      let postPurchased = 0
+      let postSold = 0
+      let postDamaged = 0
+      let postPurRet = 0
+      let postSalesRet = 0
+      for (const p of purchasesByProduct.get(pid) ?? []) {
+        if (afterRange(p.date)) postPurchased += p.total_pcs
+      }
+      // sale_items don't carry their own date — join via sale_id to the
+      // parent sale's date using the salesDateMap built from useSales().
+      for (const si of saleItemsByProduct.get(pid) ?? []) {
+        const saleDate = salesDateMap.get(String(si.sale_id))
+        if (saleDate && afterRange(saleDate)) postSold += si.quantity_pcs
+      }
+      for (const d of damagesByProduct.get(pid) ?? []) {
+        if (afterRange(d.date)) postDamaged += d.total_pcs
+      }
+      for (const pr of purchaseReturnsByProduct.get(pid) ?? []) {
+        if (afterRange(pr.date)) postPurRet += pr.total_pcs
+      }
+      for (const sr of salesReturnsByProduct.get(pid) ?? []) {
+        if (sr.restock && afterRange(sr.date)) postSalesRet += sr.total_pcs
+      }
+
+      // ---- Period movements (within [fromDate, toDate]) ----
+      let periodPurchased = 0
+      let periodSold = 0
+      let periodDamaged = 0
+      let periodPurRet = 0
+      let periodSalesRet = 0
+      for (const p of purchasesByProduct.get(pid) ?? []) {
+        if (inRange(p.date)) periodPurchased += p.total_pcs
+      }
+      for (const si of saleItemsByProduct.get(pid) ?? []) {
+        const saleDate = salesDateMap.get(String(si.sale_id))
+        if (saleDate && inRange(saleDate)) periodSold += si.quantity_pcs
+      }
+      for (const d of damagesByProduct.get(pid) ?? []) {
+        if (inRange(d.date)) periodDamaged += d.total_pcs
+      }
+      for (const pr of purchaseReturnsByProduct.get(pid) ?? []) {
+        if (inRange(pr.date)) periodPurRet += pr.total_pcs
+      }
+      for (const sr of salesReturnsByProduct.get(pid) ?? []) {
+        if (sr.restock && inRange(sr.date)) periodSalesRet += sr.total_pcs
+      }
+
+      // ---- Backward reconciliation ----
+      let closingAtToDate: number
+      let openingAtFromDate: number
+      if (isAllTime) {
+        // All Time: opening = 0 (seed), closing = live stock. Period = full
+        // cumulative (matches the existing InventoryRow fields).
+        closingAtToDate = liveStockPcs
+        openingAtFromDate = 0
+      } else {
+        closingAtToDate =
+          liveStockPcs -
+          postPurchased +
+          postSold +
+          postDamaged +
+          postPurRet -
+          postSalesRet
+        openingAtFromDate =
+          closingAtToDate -
+          periodPurchased +
+          periodSold +
+          periodDamaged +
+          periodPurRet -
+          periodSalesRet
+      }
+
+      const purchaseRatePerPiece = getPurchaseRatePerPiece(row.product)
+      const stockValue = closingAtToDate * purchaseRatePerPiece
+      const closingOuter = cf > 1 ? Math.trunc(closingAtToDate / cf) : 0
+      const closingLoosePcs = cf > 1 ? closingAtToDate - closingOuter * cf : closingAtToDate
+
+      return {
+        ...row,
+        post_purchased_pcs: postPurchased,
+        post_sold_pcs: postSold,
+        post_damaged_pcs: postDamaged,
+        post_purchase_returned_pcs: postPurRet,
+        post_sales_returned_pcs: postSalesRet,
+        period_purchased_pcs: periodPurchased,
+        period_sold_pcs: periodSold,
+        period_damaged_pcs: periodDamaged,
+        period_purchase_returned_pcs: periodPurRet,
+        period_sales_returned_pcs: periodSalesRet,
+        closing_at_to_date: closingAtToDate,
+        opening_at_from_date: openingAtFromDate,
+        period_dmg_ret_pcs: periodDamaged + periodPurRet,
+        stock_value: stockValue,
+        closing_outer: closingOuter,
+        closing_loose_pcs: closingLoosePcs,
+      }
+    })
+  }, [inventory, purchasesByProduct, saleItemsByProduct, damagesByProduct,
+      purchaseReturnsByProduct, salesReturnsByProduct, salesDateMap,
+      fromDate, toDate, isAllTime])
+
+  // ---- Auto-populated dropdown options ----
   const companies = useMemo(() => {
     const set = new Set<string>()
     ;(inventory ?? []).forEach((r) => {
@@ -118,25 +441,20 @@ export function Inventory() {
     return Array.from(set).sort((a, b) => a.localeCompare(b))
   }, [inventory])
 
-  // ---- Real-time search: Product Name, SKU, HSN Code, OR Company Name ----
-  // Company name matching is case-insensitive so searching "manpasand" finds
-  // "Manpasand" products too.
+  // ---- Real-time search ----
   const searched = useMemo(() => {
     const q = search.trim().toLowerCase()
-    if (!q) return inventory ?? []
-    return (inventory ?? []).filter(
+    if (!q) return dayWiseRows
+    return dayWiseRows.filter(
       (row) =>
         row.product.name.toLowerCase().includes(q) ||
         row.product.sku.toLowerCase().includes(q) ||
         row.product.hsn_code.toLowerCase().includes(q) ||
         (row.product.company_name ?? '').toLowerCase().includes(q)
     )
-  }, [inventory, search])
+  }, [dayWiseRows, search])
 
-  // ---- Apply the new dropdown filters on top of the search result ----
-  // Company + Category filters compare case-insensitively (trim +
-  // toLowerCase) so trailing spaces or casing differences never break the
-  // match (root cause of the original Company filter bug).
+  // ---- Apply dropdown filters ----
   const dropdownFiltered = useMemo(() => {
     const companyKey = companyFilter !== 'all' ? companyFilter.trim().toLowerCase() : 'all'
     const categoryKey = categoryFilter !== 'all' ? categoryFilter.trim().toLowerCase() : 'all'
@@ -149,25 +467,20 @@ export function Inventory() {
         const rowCategory = (row.product.category ?? '').trim().toLowerCase()
         if (rowCategory !== categoryKey) return false
       }
-      // Type filter: legacy rows (is_loose === undefined) read as Packaged.
       if (typeFilter === 'packaged' && Boolean(row.product.is_loose)) return false
       if (typeFilter === 'loose' && !Boolean(row.product.is_loose)) return false
-      // Stock Status filter:
-      //   in  → closing_pcs > 0   (broadest; includes low)
-      //   low → 0 < closing_pcs ≤ 10
-      //   out → closing_pcs ≤ 0
-      if (stockStatusFilter === 'in' && !(row.closing_pcs > 0)) return false
-      if (
-        stockStatusFilter === 'low' &&
-        !(row.closing_pcs > 0 && row.closing_pcs <= LOW_STOCK_THRESHOLD)
-      )
+      // Stock Status filter uses closing_at_to_date (period-corrected):
+      if (stockStatusFilter === 'in' && !(row.closing_at_to_date > 0)) return false
+      if (stockStatusFilter === 'low' &&
+          !(row.closing_at_to_date > 0 && row.closing_at_to_date <= LOW_STOCK_THRESHOLD))
         return false
-      if (stockStatusFilter === 'out' && !(row.closing_pcs <= 0)) return false
+      if (stockStatusFilter === 'out' && !(row.closing_at_to_date <= 0)) return false
+      if (stockStatusFilter === 'negative' && !(row.closing_at_to_date < 0)) return false
       return true
     })
   }, [searched, companyFilter, categoryFilter, typeFilter, stockStatusFilter])
 
-  // ---- Apply the existing FEFO/shelf-life tab on top of the dropdowns ----
+  // ---- Apply FEFO/shelf-life tab ----
   const filtered = useMemo(() => {
     switch (tab) {
       case 'near-expiry':
@@ -189,9 +502,6 @@ export function Inventory() {
     }
   }, [dropdownFiltered, tab])
 
-  // ---- Tab counts reflect the dropdown-filtered set (so each tab badge
-  // shows what would be visible if the user switched to that tab, given the
-  // current search + dropdown filters).
   const tabCounts = useMemo(
     () => ({
       all: dropdownFiltered.length,
@@ -204,22 +514,23 @@ export function Inventory() {
       expired: dropdownFiltered.filter(
         (r) => r.days_until_expiry != null && r.days_until_expiry < 0
       ).length,
-      damagedStock: dropdownFiltered.filter((r) => r.store_damaged_pcs > 0)
-        .length,
+      damagedStock: dropdownFiltered.filter((r) => r.store_damaged_pcs > 0).length,
     }),
     [dropdownFiltered]
   )
 
-  // ---- Summary totals — now reflect the FILTERED list (per spec) ----
-  // i.e., whatever is currently visible in the table after every filter
-  // dimension (search + dropdowns + tab) has been applied.
+  // ---- Summary totals (reflect the FILTERED list) ----
   const totals = useMemo(() => {
     return filtered.reduce(
       (acc, row) => {
-        acc.closingPcs += row.closing_pcs
-        acc.closingBags += row.closing_bags
-        acc.value += row.bag_value
-        acc.lowStock += row.closing_pcs <= LOW_STOCK_THRESHOLD ? 1 : 0
+        acc.openingPcs += row.opening_at_from_date
+        acc.purchasedPcs += row.period_purchased_pcs
+        acc.soldPcs += row.period_sold_pcs
+        acc.dmgRetPcs += row.period_dmg_ret_pcs
+        acc.closingPcs += row.closing_at_to_date
+        acc.closingOuter += row.closing_outer
+        acc.stockValue += row.stock_value
+        acc.lowStock += row.closing_at_to_date <= LOW_STOCK_THRESHOLD ? 1 : 0
         acc.nearExpiry +=
           row.days_until_expiry != null &&
           row.days_until_expiry >= 0 &&
@@ -232,9 +543,13 @@ export function Inventory() {
         return acc
       },
       {
+        openingPcs: 0,
+        purchasedPcs: 0,
+        soldPcs: 0,
+        dmgRetPcs: 0,
         closingPcs: 0,
-        closingBags: 0,
-        value: 0,
+        closingOuter: 0,
+        stockValue: 0,
         lowStock: 0,
         nearExpiry: 0,
         expired: 0,
@@ -243,7 +558,7 @@ export function Inventory() {
     )
   }, [filtered])
 
-  // ---- Clear Filters: reset search + all dropdowns (tab stays as-is) ----
+  // ---- Clear Filters ----
   const hasActiveFilters =
     search.trim() !== '' ||
     companyFilter !== 'all' ||
@@ -259,27 +574,30 @@ export function Inventory() {
     setTypeFilter('all')
   }
 
+  // ---- Date range label for display + print ----
+  const dateRangeLabel = useMemo(() => {
+    if (isAllTime) return 'All-Time Cumulative'
+    if (fromDate === toDate) return formatDate(fromDate)
+    return `${formatDate(fromDate)} to ${formatDate(toDate)}`
+  }, [fromDate, toDate, isAllTime])
+
+  // ---- CSV export (day-wise columns) ----
   const exportCsv = () => {
     const rows: (string | number)[][] = [
+      [`Day-Wise Inventory Stock Report — ${dateRangeLabel}`],
+      [`Generated: ${todayISO()}`, `Company: ${companyFilter === 'all' ? 'All Companies' : companyFilter}`],
+      [],
       [
         'SKU',
         'Product Name',
         'Company',
-        'HSN',
         'Pack Size',
-        'Outer Unit',
         'Conversion',
-        'Latest MFG',
-        'Earliest Expiry',
-        'Days Until Expiry',
-        'Opening Stock (Pcs)',
-        'Purchased (Pcs)',
-        'Sold (Pcs)',
-        'Damaged Godown (Pcs)',
-        'Damaged Store (Pcs)',
-        'Purchase Returned (Pcs)',
-        'Sales Returned (Pcs)',
-        'Closing (Qty)',
+        'Opening (Pcs)',
+        'Purchased (+)',
+        'Sold (-)',
+        'Dmg/Ret (Pcs)',
+        'Closing (Pcs)',
         'Closing (Outer)',
         'Stock Value (₹)',
       ],
@@ -287,34 +605,56 @@ export function Inventory() {
         r.product.sku,
         r.product.name,
         r.product.company_name,
-        r.product.hsn_code,
         r.product.pack_size || '',
-        r.product.outer_unit,
-        r.product.conversion_factor,
-        r.latest_mfg_date || '',
-        r.earliest_expiry_date || '',
-        r.days_until_expiry != null ? r.days_until_expiry : '',
-        r.opening_stock_pcs,
-        r.purchased_pcs,
-        r.sold_pcs,
-        r.godown_damaged_pcs,
-        r.store_damaged_pcs,
-        r.purchase_returned_pcs,
-        r.sales_returned_pcs,
-        r.closing_pcs,
-        r.closing_bags,
-        r.bag_value.toFixed(2),
+        `${r.product.conversion_factor} ${r.product.base_unit}/${r.product.outer_unit}`,
+        r.opening_at_from_date,
+        r.period_purchased_pcs,
+        r.period_sold_pcs,
+        r.period_dmg_ret_pcs,
+        r.closing_at_to_date,
+        r.closing_outer,
+        r.stock_value.toFixed(2),
       ]),
+      [],
+      [
+        'TOTAL',
+        '', '', '', '',
+        totals.openingPcs,
+        totals.purchasedPcs,
+        totals.soldPcs,
+        totals.dmgRetPcs,
+        totals.closingPcs,
+        totals.closingOuter,
+        totals.stockValue.toFixed(2),
+      ],
     ]
     downloadCSV(`inventory-${todayISO()}`, rows)
     toast({ title: 'CSV downloaded', description: `${filtered.length} rows` })
+  }
+
+  // ---- Print / Save PDF (A4 Landscape, company-grouped) ----
+  const printReport = () => {
+    if (filtered.length === 0) {
+      toast({ title: 'Nothing to print', variant: 'destructive' })
+      return
+    }
+    const html = buildInventoryPrintHtml(filtered, totals, {
+      storeName: settings?.store_name || 'Matri Enterprise',
+      storeAddress: settings?.address || '',
+      storePhone: settings?.phone || '',
+      storeGstin: settings?.gstin || '',
+      dateRangeLabel,
+      companyFilter: companyFilter === 'all' ? 'All Companies' : companyFilter,
+    })
+    const css = buildInventoryPrintCss()
+    printInvoiceInIframe(html, css)
   }
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="Inventory · Real-time Stock Ledger"
-        description="Live stock position reconstructed from opening + purchases − sales − damages, with FEFO shelf-life tracking."
+        description="Live stock position with day-wise movement analysis and company-wise PDF reports."
         actions={
           <div className="flex items-center gap-2">
             <Button
@@ -333,9 +673,12 @@ export function Inventory() {
                   toast({ title: 'Recalculate failed', description: String(e), variant: 'destructive' })
                 }
               }}
-              title="Recompute all product stock from net ledger math (purchases - sales - damages + returns)"
+              title="Recompute all product stock from net ledger math"
             >
               <RefreshCw className="mr-1 h-4 w-4" /> Recalculate Stock
+            </Button>
+            <Button variant="outline" onClick={printReport} title="Print / Save PDF (A4 Landscape)">
+              <Printer className="mr-1 h-4 w-4" /> Print / Save PDF
             </Button>
             <Button variant="outline" onClick={exportCsv}>
               <Download className="mr-1 h-4 w-4" /> Export CSV
@@ -344,19 +687,109 @@ export function Inventory() {
         }
       />
 
+      {/* ---- Date Filter Bar ---- */}
+      <Card>
+        <CardContent className="p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <CalendarDays className="h-4 w-4 text-muted-foreground" />
+            <span className="text-xs font-medium text-muted-foreground">Date Range:</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                variant={datePreset === 'today' ? 'default' : 'outline'}
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => setDatePreset('today')}
+              >
+                Today
+              </Button>
+              <Button
+                variant={datePreset === 'yesterday' ? 'default' : 'outline'}
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => setDatePreset('yesterday')}
+              >
+                Yesterday
+              </Button>
+              <Button
+                variant={datePreset === 'this-month' ? 'default' : 'outline'}
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => setDatePreset('this-month')}
+              >
+                This Month
+              </Button>
+              <Button
+                variant={datePreset === 'all-time' ? 'default' : 'outline'}
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => setDatePreset('all-time')}
+              >
+                All Time
+              </Button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Input
+                type="date"
+                value={fromDate}
+                onChange={(e) => {
+                  setFromDate(e.target.value)
+                  setDatePreset('custom')
+                }}
+                className="h-8 w-[150px] text-xs"
+                title="From Date"
+              />
+              <span className="text-xs text-muted-foreground">→</span>
+              <Input
+                type="date"
+                value={toDate}
+                onChange={(e) => {
+                  setToDate(e.target.value)
+                  setDatePreset('custom')
+                }}
+                className="h-8 w-[150px] text-xs"
+                title="To Date"
+              />
+            </div>
+            <span className="ml-auto rounded-md bg-muted/50 px-2 py-1 text-[11px] text-muted-foreground">
+              {dateRangeLabel}
+            </span>
+          </div>
+        </CardContent>
+      </Card>
+
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 xl:grid-cols-6">
         <StatCard label="Total SKUs" value={String(filtered.length)} />
+        <StatCard
+          label="Opening Pcs"
+          value={formatNumber(totals.openingPcs, 0)}
+          variant="default"
+        />
+        <StatCard
+          label="Purchased (+)"
+          value={formatNumber(totals.purchasedPcs, 0)}
+          variant="success"
+        />
+        <StatCard
+          label="Sold (−)"
+          value={formatNumber(totals.soldPcs, 0)}
+          variant="danger"
+        />
+        <StatCard
+          label="Dmg/Ret"
+          value={formatNumber(totals.dmgRetPcs, 0)}
+          variant="warning"
+        />
         <StatCard
           label="Closing Pcs"
           value={formatNumber(totals.closingPcs, 0)}
           variant="info"
         />
         <StatCard
-          label="Closing Bags"
-          value={formatNumber(totals.closingBags, 0)}
-          variant="success"
+          label="Closing Outer"
+          value={formatNumber(totals.closingOuter, 0)}
+          variant="info"
         />
-        <StatCard label="Stock Value" value={formatINR(totals.value)} />
+        <StatCard label="Stock Value" value={formatINR(totals.stockValue)} />
         <StatCard
           label="Near Expiry ≤30d"
           value={String(totals.nearExpiry)}
@@ -376,8 +809,6 @@ export function Inventory() {
             <strong>Damaged Stock (Store):</strong>{' '}
             {formatNumber(totals.storeDamagedPcs, 0)} Pcs across{' '}
             {filtered.filter((r) => r.store_damaged_pcs > 0).length} SKU(s).
-            These are store-returned damaged goods tracked separately — sellable
-            godown stock is NOT affected.
           </span>
         </div>
       )}
@@ -385,14 +816,13 @@ export function Inventory() {
       {totals.lowStock > 0 && (
         <div className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-800">
           <AlertTriangle className="h-4 w-4" />
-          {totals.lowStock} SKU{totals.lowStock > 1 ? 's are' : ' is'} running
-          low (≤ {LOW_STOCK_THRESHOLD} Pcs). Consider reordering.
+          {totals.lowStock} SKU{totals.lowStock > 1 ? 's are' : ' is'} running low (≤ {LOW_STOCK_THRESHOLD} Pcs).
         </div>
       )}
 
       <Card>
         <CardContent className="p-4">
-          {/* ---- Filter-Wise Toolbar (search + dropdowns + Clear) ---- */}
+          {/* ---- Filter-Wise Toolbar ---- */}
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <div className="relative min-w-[200px] max-w-md flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -411,9 +841,7 @@ export function Inventory() {
               <SelectContent>
                 <SelectItem value="all">All Companies</SelectItem>
                 {companies.map((c) => (
-                  <SelectItem key={c} value={c}>
-                    {c}
-                  </SelectItem>
+                  <SelectItem key={c} value={c}>{c}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -425,9 +853,7 @@ export function Inventory() {
               <SelectContent>
                 <SelectItem value="all">All Categories</SelectItem>
                 {categories.map((c) => (
-                  <SelectItem key={c} value={c}>
-                    {c}
-                  </SelectItem>
+                  <SelectItem key={c} value={c}>{c}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -444,6 +870,7 @@ export function Inventory() {
                 <SelectItem value="in">In Stock (&gt; 0)</SelectItem>
                 <SelectItem value="low">Low Stock (≤ 10)</SelectItem>
                 <SelectItem value="out">Out of Stock (≤ 0)</SelectItem>
+                <SelectItem value="negative">Negative Stock (&lt; 0)</SelectItem>
               </SelectContent>
             </Select>
 
@@ -472,7 +899,7 @@ export function Inventory() {
             </Button>
           </div>
 
-          {/* ---- Existing filter tabs (counts now reflect dropdown-filtered set) ---- */}
+          {/* ---- FEFO tabs ---- */}
           <Tabs
             value={tab}
             onValueChange={(v) => setTab(v as InvTab)}
@@ -493,7 +920,7 @@ export function Inventory() {
           </Tabs>
 
           {inventory === undefined ? (
-            <TableSkeleton rows={6} cols={10} />
+            <TableSkeleton rows={6} cols={11} />
           ) : filtered.length === 0 ? (
             <SmartEmptyState
               totalUnfilteredCount={(inventory ?? []).length}
@@ -506,34 +933,41 @@ export function Inventory() {
           ) : (
             <div className="scrollbar-thin overflow-x-auto rounded-md border border-border">
               <Table>
-                <TableHeader>
+                <TableHeader className="sticky top-0 z-10 bg-card">
                   <TableRow>
-                    <TableHead>SKU</TableHead>
-                    <TableHead>Product</TableHead>
-                    <TableHead>Pack Size</TableHead>
-                    <TableHead>Conversion</TableHead>
-                    <TableHead className="text-right">Current Stock (Pcs)</TableHead>
-                    <TableHead className="text-right">Purchased (Pcs)</TableHead>
-                    <TableHead className="text-right">Sold (Pcs)</TableHead>
-                    <TableHead className="text-right">Dmg Godown (Pcs)</TableHead>
-                    <TableHead className="text-right">Dmg Store (Pcs)</TableHead>
-                    <TableHead className="text-right">Pur. Ret. (Pcs)</TableHead>
-                    <TableHead className="text-right">Sales Ret. (Pcs)</TableHead>
-                    <TableHead className="text-right">Closing (Qty)</TableHead>
-                    <TableHead className="text-right">Closing (Outer)</TableHead>
-                    <TableHead className="text-right">Stock Value</TableHead>
-                    <TableHead>MFG Date</TableHead>
-                    <TableHead>Expiry (FEFO)</TableHead>
-                    <TableHead className="text-right">Actions</TableHead>
+                    <TableHead className="text-xs">SKU</TableHead>
+                    <TableHead className="text-xs">Product</TableHead>
+                    <TableHead className="text-xs">Pack Size</TableHead>
+                    <TableHead className="text-xs">Conv.</TableHead>
+                    <TableHead className="text-right text-xs">Opening (Pcs)</TableHead>
+                    <TableHead className="text-right text-xs">Purchased (+)</TableHead>
+                    <TableHead className="text-right text-xs">Sold (−)</TableHead>
+                    <TableHead className="text-right text-xs">Dmg/Ret</TableHead>
+                    <TableHead className="text-right text-xs">Closing (Pcs)</TableHead>
+                    <TableHead className="text-right text-xs">Closing (Outer)</TableHead>
+                    <TableHead className="text-right text-xs">Stock Value (₹)</TableHead>
+                    <TableHead className="text-xs">Expiry (FEFO)</TableHead>
+                    <TableHead className="text-right text-xs">Actions</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {filtered.map((r) => {
-                    const low = r.closing_pcs <= LOW_STOCK_THRESHOLD
+                    const closing = r.closing_at_to_date
+                    const isNegative = closing < 0
+                    const isZero = closing === 0
+                    const low = closing > 0 && closing <= LOW_STOCK_THRESHOLD
                     return (
                       <TableRow
                         key={r.product.id}
-                        className={low ? 'bg-amber-50/50' : ''}
+                        className={
+                          isNegative
+                            ? 'bg-red-50/60'
+                            : isZero
+                              ? 'bg-amber-50/50'
+                              : low
+                                ? 'bg-amber-50/30'
+                                : ''
+                        }
                       >
                         <TableCell className="font-mono text-xs">
                           {r.product.sku}
@@ -554,48 +988,43 @@ export function Inventory() {
                           {formatNumber(r.product.conversion_factor, 0)}{' '}
                           {r.product.base_unit}
                         </TableCell>
-                        <TableCell className={`text-right text-xs ${r.opening_stock_pcs < 0 ? 'font-semibold text-red-600' : ''}`}>
-                          {formatNumber(r.opening_stock_pcs, 0)}
+                        <TableCell className="text-right text-xs text-muted-foreground">
+                          {formatNumber(r.opening_at_from_date, 0)}
                         </TableCell>
                         <TableCell className="text-right text-xs text-emerald-600">
-                          +{formatNumber(r.purchased_pcs, 0)}
+                          +{formatNumber(r.period_purchased_pcs, 0)}
                         </TableCell>
                         <TableCell className="text-right text-xs text-red-600">
-                          -{formatNumber(r.sold_pcs, 0)}
+                          −{formatNumber(r.period_sold_pcs, 0)}
                         </TableCell>
                         <TableCell className="text-right text-xs text-amber-600">
-                          {r.godown_damaged_pcs > 0
-                            ? `-${formatNumber(r.godown_damaged_pcs, 0)}`
+                          {r.period_dmg_ret_pcs > 0
+                            ? formatNumber(r.period_dmg_ret_pcs, 0)
                             : '—'}
                         </TableCell>
-                        <TableCell className="text-right text-xs text-blue-700">
-                          {r.store_damaged_pcs > 0
-                            ? `+${formatNumber(r.store_damaged_pcs, 0)}`
-                            : '—'}
-                        </TableCell>
-                        <TableCell className="text-right text-xs text-rose-600">
-                          -{formatNumber(r.purchase_returned_pcs, 0)}
-                        </TableCell>
-                        <TableCell className="text-right text-xs text-emerald-600">
-                          +{formatNumber(r.sales_returned_pcs, 0)}
-                        </TableCell>
-                        <TableCell className={`text-right text-xs font-semibold ${r.closing_pcs < 0 ? 'text-red-600' : ''}`}>
-                          {formatNumber(r.closing_pcs, 0)}
+                        <TableCell
+                          className={`text-right text-xs font-semibold ${
+                            isNegative ? 'text-red-600' : ''
+                          }`}
+                        >
+                          {formatNumber(closing, 0)}
                         </TableCell>
                         <TableCell className="text-right text-xs">
-                          {formatNumber(r.closing_bags, 0)} {r.product.outer_unit}
-                        </TableCell>
-                        <TableCell className="text-right text-xs">
-                          {formatINR(r.bag_value)}
-                        </TableCell>
-                        <TableCell className="text-xs">
-                          {r.latest_mfg_date ? (
-                            <span className="text-muted-foreground">
-                              {formatDate(r.latest_mfg_date)}
+                          {r.closing_outer > 0 ? (
+                            <span>
+                              {formatNumber(r.closing_outer, 0)} {r.product.outer_unit}
+                              {r.closing_loose_pcs > 0 && (
+                                <span className="text-muted-foreground">
+                                  {' '}+ {formatNumber(r.closing_loose_pcs, 0)} {r.product.base_unit}
+                                </span>
+                              )}
                             </span>
                           ) : (
                             <span className="text-muted-foreground">—</span>
                           )}
+                        </TableCell>
+                        <TableCell className="text-right text-xs">
+                          {formatINR(r.stock_value)}
                         </TableCell>
                         <TableCell className="text-xs">
                           <ExpiryBadge
@@ -1039,4 +1468,230 @@ function StatCard({
       <div className="mt-0.5 text-base font-semibold lg:text-lg">{value}</div>
     </div>
   )
+}
+
+// ----------------------------------------------------------------------------
+// Print HTML + CSS builders for the Day-Wise Inventory Stock Report (A4 Landscape)
+// ----------------------------------------------------------------------------
+
+interface PrintCtx {
+  storeName: string
+  storeAddress: string
+  storePhone: string
+  storeGstin: string
+  dateRangeLabel: string
+  companyFilter: string
+}
+
+function buildInventoryPrintHtml(
+  rows: DayWiseRow[],
+  totals: {
+    openingPcs: number
+    purchasedPcs: number
+    soldPcs: number
+    dmgRetPcs: number
+    closingPcs: number
+    closingOuter: number
+    stockValue: number
+  },
+  ctx: PrintCtx
+): string {
+  // ---- Group rows by company ----
+  const byCompany = new Map<string, DayWiseRow[]>()
+  for (const r of rows) {
+    const brand = (r.product.company_name ?? '').trim() || 'Unbranded / Custom'
+    let arr = byCompany.get(brand)
+    if (!arr) {
+      arr = []
+      byCompany.set(brand, arr)
+    }
+    arr.push(r)
+  }
+  const companyGroups = Array.from(byCompany.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([brand, prows]) => ({ brand, rows: prows }))
+
+  // ---- Build company blocks ----
+  const companyBlocks = companyGroups
+    .map((g) => {
+      const subtotals = g.rows.reduce(
+        (acc, r) => {
+          acc.opening += r.opening_at_from_date
+          acc.purchased += r.period_purchased_pcs
+          acc.sold += r.period_sold_pcs
+          acc.dmgRet += r.period_dmg_ret_pcs
+          acc.closing += r.closing_at_to_date
+          acc.outer += r.closing_outer
+          acc.value += r.stock_value
+          return acc
+        },
+        { opening: 0, purchased: 0, sold: 0, dmgRet: 0, closing: 0, outer: 0, value: 0 }
+      )
+      const rowsHtml = g.rows
+        .map((r, i) => {
+          const closing = r.closing_at_to_date
+          const bg = closing < 0 ? '#fee2e2' : closing === 0 ? '#fef3c7' : ''
+          const outerDisplay =
+            r.closing_outer > 0
+              ? `${formatNumber(r.closing_outer, 0)} ${r.product.outer_unit}${
+                  r.closing_loose_pcs > 0
+                    ? ` + ${formatNumber(r.closing_loose_pcs, 0)} ${r.product.base_unit}`
+                    : ''
+                }`
+              : '—'
+          return `
+        <tr${bg ? ` style="background:${bg};"` : ''}>
+          <td style="padding:3px 5px; border:1px solid #000; text-align:center;">${i + 1}</td>
+          <td style="padding:3px 5px; border:1px solid #000; font-family:monospace; font-size:9px;">${escapeHtml(r.product.sku)}</td>
+          <td style="padding:3px 5px; border:1px solid #000;">
+            <strong>${escapeHtml(r.product.name)}</strong>
+            <div style="font-size:8px; color:#555;">${escapeHtml(r.product.pack_size || '—')}</div>
+          </td>
+          <td style="padding:3px 5px; border:1px solid #000; text-align:center; font-size:9px;">
+            1 ${escapeHtml(r.product.outer_unit)} = ${formatNumber(r.product.conversion_factor, 0)} ${escapeHtml(r.product.base_unit)}
+          </td>
+          <td style="padding:3px 5px; border:1px solid #000; text-align:right;">${formatNumber(r.opening_at_from_date, 0)}</td>
+          <td style="padding:3px 5px; border:1px solid #000; text-align:right; color:#047857;">+${formatNumber(r.period_purchased_pcs, 0)}</td>
+          <td style="padding:3px 5px; border:1px solid #000; text-align:right; color:#b91c1c;">−${formatNumber(r.period_sold_pcs, 0)}</td>
+          <td style="padding:3px 5px; border:1px solid #000; text-align:right; color:#b45309;">${r.period_dmg_ret_pcs > 0 ? formatNumber(r.period_dmg_ret_pcs, 0) : '—'}</td>
+          <td style="padding:3px 5px; border:1px solid #000; text-align:right; font-weight:700;${closing < 0 ? ' color:#b91c1c;' : ''}">${formatNumber(closing, 0)}</td>
+          <td style="padding:3px 5px; border:1px solid #000; text-align:right; font-size:9px;">${outerDisplay}</td>
+          <td style="padding:3px 5px; border:1px solid #000; text-align:right;">${formatINR(r.stock_value)}</td>
+        </tr>`
+        })
+        .join('')
+      return `
+      <tr style="background:#e5e7eb;">
+        <td colspan="11" style="padding:4px 6px; border:1px solid #000; font-weight:700; text-transform:uppercase; font-size:11px;">
+          ${escapeHtml(g.brand)} <span style="font-weight:400; color:#555;">(${g.rows.length} SKU${g.rows.length === 1 ? '' : 's'})</span>
+        </td>
+      </tr>
+      ${rowsHtml}
+      <tr style="background:#f3f4f6; font-weight:600;">
+        <td colspan="4" style="padding:3px 5px; border:1px solid #000; text-align:right; font-size:10px; text-transform:uppercase;">Subtotal — ${escapeHtml(g.brand)}</td>
+        <td style="padding:3px 5px; border:1px solid #000; text-align:right;">${formatNumber(subtotals.opening, 0)}</td>
+        <td style="padding:3px 5px; border:1px solid #000; text-align:right;">${formatNumber(subtotals.purchased, 0)}</td>
+        <td style="padding:3px 5px; border:1px solid #000; text-align:right;">${formatNumber(subtotals.sold, 0)}</td>
+        <td style="padding:3px 5px; border:1px solid #000; text-align:right;">${formatNumber(subtotals.dmgRet, 0)}</td>
+        <td style="padding:3px 5px; border:1px solid #000; text-align:right;">${formatNumber(subtotals.closing, 0)}</td>
+        <td style="padding:3px 5px; border:1px solid #000; text-align:right;">${formatNumber(subtotals.outer, 0)}</td>
+        <td style="padding:3px 5px; border:1px solid #000; text-align:right;">${formatINR(subtotals.value)}</td>
+      </tr>`
+    })
+    .join('')
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Day-Wise Inventory Stock Report — ${escapeHtml(ctx.dateRangeLabel)}</title>
+</head>
+<body style="font-family: 'Noto Sans', 'Helvetica', sans-serif; color:#000; margin:0; padding:8mm;">
+  <div style="text-align:center; margin-bottom:6px;">
+    <div style="font-size:9px; font-weight:700; letter-spacing:1px;">DAY-WISE INVENTORY STOCK REPORT</div>
+    <div style="font-size:20px; font-weight:800; letter-spacing:1px; margin-top:2px;">${escapeHtml(ctx.storeName)}</div>
+    ${ctx.storeAddress ? `<div style="font-size:9px;">${escapeHtml(ctx.storeAddress)}</div>` : ''}
+    <div style="font-size:9px;">
+      ${ctx.storePhone ? `<strong>Phone:</strong> ${escapeHtml(ctx.storePhone)} &nbsp;·&nbsp;` : ''}
+      ${ctx.storeGstin ? `<strong>GSTIN:</strong> <span style="font-family:monospace;">${escapeHtml(ctx.storeGstin)}</span>` : ''}
+    </div>
+  </div>
+
+  <div style="display:flex; justify-content:space-between; font-size:10px; border:2px solid #000; padding:4px 6px; margin-bottom:6px;">
+    <div><strong>Date Range:</strong> ${escapeHtml(ctx.dateRangeLabel)}</div>
+    <div><strong>Company:</strong> ${escapeHtml(ctx.companyFilter)}</div>
+    <div><strong>Generated:</strong> ${todayISO()}</div>
+  </div>
+
+  <!-- KPI Summary Strip -->
+  <table style="width:100%; border-collapse:collapse; font-size:10px; margin-bottom:8px;">
+    <tr style="background:#e5e7eb; font-weight:700;">
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">Total SKUs</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">Opening Pcs</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">Purchased (+)</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">Sold (−)</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">Dmg/Ret</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">Closing Pcs</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">Closing Outer</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">Stock Value (₹)</td>
+    </tr>
+    <tr style="font-weight:600;">
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">${rows.length}</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">${formatNumber(totals.openingPcs, 0)}</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center; color:#047857;">${formatNumber(totals.purchasedPcs, 0)}</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center; color:#b91c1c;">${formatNumber(totals.soldPcs, 0)}</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center; color:#b45309;">${formatNumber(totals.dmgRetPcs, 0)}</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">${formatNumber(totals.closingPcs, 0)}</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">${formatNumber(totals.closingOuter, 0)}</td>
+      <td style="padding:4px 6px; border:1px solid #000; text-align:center;">${formatINR(totals.stockValue)}</td>
+    </tr>
+  </table>
+
+  <!-- Main detail table -->
+  <table style="width:100%; border-collapse:collapse; font-size:9.5px;">
+    <thead>
+      <tr style="background:#e5e7eb;">
+        <th style="padding:4px 5px; border:1px solid #000; width:24px;">Sl</th>
+        <th style="padding:4px 5px; border:1px solid #000; text-align:left;">SKU</th>
+        <th style="padding:4px 5px; border:1px solid #000; text-align:left;">Product Name</th>
+        <th style="padding:4px 5px; border:1px solid #000; text-align:center;">Conversion</th>
+        <th style="padding:4px 5px; border:1px solid #000; text-align:right;">Opening (Pcs)</th>
+        <th style="padding:4px 5px; border:1px solid #000; text-align:right;">Purchased (+)</th>
+        <th style="padding:4px 5px; border:1px solid #000; text-align:right;">Sold (−)</th>
+        <th style="padding:4px 5px; border:1px solid #000; text-align:right;">Dmg/Ret</th>
+        <th style="padding:4px 5px; border:1px solid #000; text-align:right;">Closing (Pcs)</th>
+        <th style="padding:4px 5px; border:1px solid #000; text-align:right;">Closing (Outer)</th>
+        <th style="padding:4px 5px; border:1px solid #000; text-align:right;">Stock Value (₹)</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${companyBlocks || '<tr><td colspan="11" style="padding:8px; text-align:center; border:1px solid #000;">No products match the selected filters.</td></tr>'}
+    </tbody>
+    <tfoot>
+      <tr style="background:#e5e7eb; font-weight:800;">
+        <td colspan="4" style="padding:5px 6px; border:2px solid #000; text-align:right; font-size:11px;">GRAND TOTAL</td>
+        <td style="padding:5px 6px; border:2px solid #000; text-align:right;">${formatNumber(totals.openingPcs, 0)}</td>
+        <td style="padding:5px 6px; border:2px solid #000; text-align:right;">${formatNumber(totals.purchasedPcs, 0)}</td>
+        <td style="padding:5px 6px; border:2px solid #000; text-align:right;">${formatNumber(totals.soldPcs, 0)}</td>
+        <td style="padding:5px 6px; border:2px solid #000; text-align:right;">${formatNumber(totals.dmgRetPcs, 0)}</td>
+        <td style="padding:5px 6px; border:2px solid #000; text-align:right; font-size:13px;">${formatNumber(totals.closingPcs, 0)}</td>
+        <td style="padding:5px 6px; border:2px solid #000; text-align:right;">${formatNumber(totals.closingOuter, 0)}</td>
+        <td style="padding:5px 6px; border:2px solid #000; text-align:right; font-size:13px;">${formatINR(totals.stockValue)}</td>
+      </tr>
+    </tfoot>
+  </table>
+
+  <div style="margin-top:10mm; display:flex; justify-content:space-between; font-size:9px; color:#555;">
+    <div>Printed: ${new Date().toLocaleString()}</div>
+    <div style="text-align:center; width:30%;">
+      <div style="border-top:1px solid #000; padding-top:2px;">Authorized Signatory</div>
+    </div>
+  </div>
+</body>
+</html>`
+}
+
+function buildInventoryPrintCss(): string {
+  return `
+@page {
+  size: A4 landscape;
+  margin: 10mm;
+}
+@media print {
+  body { padding: 0 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  table { page-break-inside: auto; }
+  tr { page-break-inside: avoid; }
+  thead { display: table-header-group; }
+  tfoot { display: table-footer-group; }
+}
+`
+}
+
+function escapeHtml(s: string): string {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }

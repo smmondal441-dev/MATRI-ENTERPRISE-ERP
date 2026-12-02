@@ -281,6 +281,17 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
   const [saving, setSaving] = useState(false)
   const [loadingEdit, setLoadingEdit] = useState(false)
 
+  // ---- Edit-mode: original item qty tracking for stock-cap correction ----
+  // When a saved sale is loaded for editing, each line's original
+  // `quantity_pcs` is stored here keyed by the cart line's `uid`. The
+  // effective available stock for a catalog item in edit mode is:
+  //   `currentProductStock + originalItemQty`
+  // because the original sale already deducted `originalItemQty` from the
+  // product's `opening_stock_pcs`. Without this correction, the user
+  // couldn't increase the qty beyond the already-reduced stock — the input
+  // would appear "locked" at the original value.
+  const [originalItemQtys, setOriginalItemQtys] = useState<Map<string, number>>(new Map())
+
   const isEditMode = editSaleId != null
 
   // ----------------------------------------------------------------------------
@@ -391,6 +402,26 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
           }
         }
         setCart(newCart)
+        // ---- Populate the original-qty map for stock-cap correction ----
+        // Each cart line's uid maps to the original sale_item's quantity_pcs.
+        // Used in the render to compute effective available stock as:
+        //   currentProductStock + originalItemQty
+        // so the user can freely increase/decrease qty in edit mode without
+        // the input appearing locked at the original value.
+        const origMap = new Map<string, number>()
+        for (const line of newCart) {
+          const origItem = items.find(
+            (it) =>
+              (it.product_id != null &&
+                line.product != null &&
+                String(it.product_id) === String(line.product.id)) ||
+              (it.product_id == null &&
+                line.product == null &&
+                it.product_name === line.itemName)
+          )
+          origMap.set(line.uid, origItem?.quantity_pcs ?? 0)
+        }
+        setOriginalItemQtys(origMap)
         // Auto-detect GST applied: if every line had gst_percent = 0, turn the
         // global Apply GST switch off.
         const anyGst = items.some((it) => it.gst_percent > 0)
@@ -429,10 +460,15 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
       const purchaseRatePerPiece = p ? getPurchaseRatePerPiece(p) : 0
       // Loose: convert billingUnit qty → base_unit qty. Packaged: qtyPcs is
       // already in base_unit (Pcs), no conversion needed.
-      const effectiveQty =
+      // NaN-tolerant: while typing, qtyPcs can briefly be NaN (when the user
+      // clears the input). Treat NaN as 0 in all live calculations so the
+      // totals don't flash ₹NaN. The onBlur normalizer snaps the state back
+      // to a clean 0 when the user leaves the field.
+      const rawQty =
         p && p.is_loose && line.billingUnit
           ? toBaseUnit(line.qtyPcs, line.billingUnit, p.base_unit)
           : line.qtyPcs
+      const effectiveQty = isNaN(rawQty) ? 0 : rawQty
       const taxable = line.rate * effectiveQty
       // GST resolution per line: when global Apply GST is off, force 0.
       // Otherwise use the per-row override (line.gstPercent).
@@ -567,7 +603,14 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
     })
   }
 
-  // Update peti/chain/loose for a packaged line. Recomputes qtyPcs.
+  // Update peti/chain/loose for a packaged line (or custom item). Recomputes
+  // qtyPcs. For custom items (product = null), conversion_factor is treated
+  // as 1 so qtyPcs = loosePcs directly.
+  //
+  // The value is NOT clamped with Math.max(0, ...) here — the input's `min={0}`
+  // attribute + the `onBlur` normalization below handle negative/empty values.
+  // Clamping inside onChange would cause the "type a minus sign then a number"
+  // flow to snap to 0 immediately, which feels like the input is locked.
   const updatePackagedQty = (
     uid: string,
     field: 'peti' | 'chain' | 'loosePcs',
@@ -575,13 +618,18 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
   ) => {
     setCart((prev) =>
       prev.map((l) => {
-        if (l.uid !== uid || !l.product || l.product.is_loose) return l
-        // Re-checkout the product locally so TS keeps the non-null narrowing
-        // inside the spread below (the spread widens `next.product` to
-        // Product | null even though we just verified it's non-null).
-        const prod = l.product
-        const next: CartLine = { ...l, [field]: Math.max(0, value) }
-        const cf = prod.conversion_factor || 1
+        if (l.uid !== uid) return l
+        // Loose products don't use peti/chain/loose — they use updateLooseQty.
+        if (l.product && l.product.is_loose) return l
+        // Custom items (product = null) and packaged items both flow through
+        // here. Custom items use cf = 1 (no peti conversion) so qtyPcs =
+        // loosePcs. Packaged items use the product's conversion_factor.
+        const cf = l.product ? (l.product.conversion_factor || 1) : 1
+        // Allow NaN (from empty input) to pass through as 0 in the computation
+        // so the user can clear the field and type a new value without the
+        // state snapping to 0 mid-keystroke.
+        const safeValue = isNaN(value) ? 0 : Math.max(0, value)
+        const next: CartLine = { ...l, [field]: safeValue }
         next.qtyPcs =
           next.peti * cf + next.chain * CHAIN_CONVERSION + next.loosePcs
         return next
@@ -589,10 +637,52 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
     )
   }
 
+  // Normalize qty on blur — if the input is empty or negative, snap to 0.
+  // This prevents stale NaN/empty values from lingering in the cart state
+  // after the user clicks away from the field.
+  const normalizeQtyOnBlur = (uid: string) => {
+    setCart((prev) =>
+      prev.map((l) => {
+        if (l.uid !== uid) return l
+        const safePeti = isNaN(l.peti) || l.peti < 0 ? 0 : l.peti
+        const safeChain = isNaN(l.chain) || l.chain < 0 ? 0 : l.chain
+        const safeLoose = isNaN(l.loosePcs) || l.loosePcs < 0 ? 0 : l.loosePcs
+        if (safePeti === l.peti && safeChain === l.chain && safeLoose === l.loosePcs) {
+          return l
+        }
+        const cf = l.product ? (l.product.conversion_factor || 1) : 1
+        return {
+          ...l,
+          peti: safePeti,
+          chain: safeChain,
+          loosePcs: safeLoose,
+          qtyPcs: safePeti * cf + safeChain * CHAIN_CONVERSION + safeLoose,
+        }
+      })
+    )
+  }
+
   // Update loose qty directly (with billingUnit conversion to base).
+  // Same NaN-tolerant pattern as updatePackagedQty.
   const updateLooseQty = (uid: string, qty: number) => {
     setCart((prev) =>
-      prev.map((l) => (l.uid === uid ? { ...l, qtyPcs: Math.max(0, qty) } : l))
+      prev.map((l) => {
+        if (l.uid !== uid) return l
+        const safeQty = isNaN(qty) ? 0 : Math.max(0, qty)
+        return { ...l, qtyPcs: safeQty }
+      })
+    )
+  }
+
+  // Normalize loose qty on blur.
+  const normalizeLooseQtyOnBlur = (uid: string) => {
+    setCart((prev) =>
+      prev.map((l) => {
+        if (l.uid !== uid) return l
+        const safeQty = isNaN(l.qtyPcs) || l.qtyPcs < 0 ? 0 : l.qtyPcs
+        if (safeQty === l.qtyPcs) return l
+        return { ...l, qtyPcs: safeQty }
+      })
     )
   }
 
@@ -764,6 +854,9 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
   // ----------------------------------------------------------------------------
   const resetForm = async () => {
     setCart([])
+    // Clear the original-qty map so a fresh bill doesn't carry over
+    // edit-mode stock-cap corrections from the previous session.
+    setOriginalItemQtys(new Map())
     setCustomerId('')
     setWalkInMode(false)
     setWalkInName('')
@@ -1212,12 +1305,25 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
                         const isLoose = line.product?.is_loose === true
                         const isCustom = line.product == null
                         const profitPerPcs = item.rate - item.purchase_rate
-                        // Low / negative stock warning (non-blocking, amber).
-                        // Skip for custom items (no stock tracking).
-                        const availableStock = line.product?.opening_stock_pcs ?? 0
+                        // ---- Effective available stock (edit-mode corrected) ----
+                        // In edit mode, the original sale already deducted
+                        // `originalItemQty` from the product's stock. So the
+                        // effective available stock for THIS edit session is:
+                        //   currentProductStock + originalItemQty
+                        // This lets the user freely increase or decrease the
+                        // qty without the input appearing "locked" at the
+                        // original value. In Live POS mode (not editing),
+                        // originalItemQty is 0 so this is just the current
+                        // stock.
+                        // Custom items (no product) have NO stock limit —
+                        // any positive qty is allowed.
+                        const originalItemQty = originalItemQtys.get(line.uid) ?? 0
+                        const currentProductStock = line.product?.opening_stock_pcs ?? 0
+                        const effectiveAvailableStock =
+                          currentProductStock + originalItemQty
                         const effectiveQty = item.quantity_pcs
                         const willGoNegative =
-                          !isCustom && effectiveQty > availableStock
+                          !isCustom && effectiveQty > effectiveAvailableStock
                         return (
                           <TableRow key={line.uid}>
                             {/* Item Name (editable) + HSN (editable) */}
@@ -1248,12 +1354,21 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
                               {willGoNegative && (
                                 <div className="mt-0.5 flex items-center gap-1 text-[10px] text-amber-600">
                                   <AlertTriangle className="h-3 w-3" />
-                                  Low stock: {formatNumber(effectiveQty, 0)} vs {formatNumber(availableStock, 0)} avail
+                                  Low stock: {formatNumber(effectiveQty, 0)} vs {formatNumber(effectiveAvailableStock, 0)} avail
+                                  {isEditMode && originalItemQty > 0 && (
+                                    <span className="text-[9px] text-muted-foreground">
+                                      (incl. {formatNumber(originalItemQty, 0)} from this bill)
+                                    </span>
+                                  )}
                                 </div>
                               )}
                             </TableCell>
 
                             {/* Qty: Peti / Chain / Loose for packaged; single + unit for loose; single for custom */}
+                            {/* All qty inputs use `value={n || ''}` so 0 shows as an
+                                empty input — this lets the user clear the field and
+                                type a new value without fighting a "0" that won't
+                                go away. onBlur normalizes empty/NaN back to 0. */}
                             <TableCell className="text-right">
                               {isLoose ? (
                                 <div className="flex items-center justify-end gap-1">
@@ -1261,10 +1376,14 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
                                     type="number"
                                     min={0}
                                     step="0.001"
-                                    value={line.qtyPcs}
+                                    value={line.qtyPcs || ''}
                                     onChange={(e) =>
-                                      updateLooseQty(line.uid, Number(e.target.value))
+                                      updateLooseQty(
+                                        line.uid,
+                                        e.target.value === '' ? NaN : Number(e.target.value)
+                                      )
                                     }
+                                    onBlur={() => normalizeLooseQtyOnBlur(line.uid)}
                                     className="h-8 w-20 text-right text-xs"
                                   />
                                   <Select
@@ -1289,10 +1408,15 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
                                     type="number"
                                     min={0}
                                     step="1"
-                                    value={line.loosePcs}
+                                    value={line.loosePcs || ''}
                                     onChange={(e) =>
-                                      updatePackagedQty(line.uid, 'loosePcs', Number(e.target.value))
+                                      updatePackagedQty(
+                                        line.uid,
+                                        'loosePcs',
+                                        e.target.value === '' ? NaN : Number(e.target.value)
+                                      )
                                     }
+                                    onBlur={() => normalizeQtyOnBlur(line.uid)}
                                     className="h-8 w-20 text-right text-xs"
                                   />
                                   <span className="ml-1 text-xs text-muted-foreground">Pcs</span>
@@ -1304,10 +1428,15 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
                                       type="number"
                                       min={0}
                                       step="1"
-                                      value={line.peti}
+                                      value={line.peti || ''}
                                       onChange={(e) =>
-                                        updatePackagedQty(line.uid, 'peti', Number(e.target.value))
+                                        updatePackagedQty(
+                                          line.uid,
+                                          'peti',
+                                          e.target.value === '' ? NaN : Number(e.target.value)
+                                        )
                                       }
+                                      onBlur={() => normalizeQtyOnBlur(line.uid)}
                                       className="h-7 w-14 text-right text-[11px]"
                                       title={`Peti / Carton (× ${line.product!.conversion_factor || 1})`}
                                     />
@@ -1320,10 +1449,15 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
                                       type="number"
                                       min={0}
                                       step="1"
-                                      value={line.chain}
+                                      value={line.chain || ''}
                                       onChange={(e) =>
-                                        updatePackagedQty(line.uid, 'chain', Number(e.target.value))
+                                        updatePackagedQty(
+                                          line.uid,
+                                          'chain',
+                                          e.target.value === '' ? NaN : Number(e.target.value)
+                                        )
                                       }
+                                      onBlur={() => normalizeQtyOnBlur(line.uid)}
                                       className="h-7 w-12 text-right text-[11px]"
                                       title={`Chain (× ${CHAIN_CONVERSION})`}
                                     />
@@ -1334,10 +1468,15 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
                                       type="number"
                                       min={0}
                                       step="1"
-                                      value={line.loosePcs}
+                                      value={line.loosePcs || ''}
                                       onChange={(e) =>
-                                        updatePackagedQty(line.uid, 'loosePcs', Number(e.target.value))
+                                        updatePackagedQty(
+                                          line.uid,
+                                          'loosePcs',
+                                          e.target.value === '' ? NaN : Number(e.target.value)
+                                        )
                                       }
+                                      onBlur={() => normalizeQtyOnBlur(line.uid)}
                                       className="h-7 w-12 text-right text-[11px]"
                                       title="Loose Pcs"
                                     />
