@@ -210,9 +210,51 @@ function isBigIntField(camelName: string): boolean {
   return false
 }
 
+// ----------------------------------------------------------------------------
+// Boolean detection + strict coercion
+// ----------------------------------------------------------------------------
+// Prisma Boolean columns in this schema:
+//   Product.isLoose, Product.isDeleted
+//   Customer.isDeleted
+//   Purchase.isDeleted
+//   Sale.isDeleted
+//   SaleItem.isDeleted
+//   Damage.damageSource  ← String, NOT Boolean (do not coerce)
+//   SalesReturn.restock  ← Boolean (the one that was failing before this fix)
+//   SalesReturn.isDeleted (via the convention `is*` prefix)
+//   PurchaseReturn.isDeleted (via the convention `is*` prefix)
+//
+// `isBooleanField()` previously only matched fields starting with `is`, which
+// meant `restock` fell through to the String fallback and got coerced to the
+// string "false" → Prisma validation error. We now explicitly include
+// `restock` (and any future non-`is`-prefixed Boolean column) in the set.
+// ----------------------------------------------------------------------------
+
+// Boolean fields that don't follow the `is*` naming convention.
+const EXPLICIT_BOOLEAN_FIELDS = new Set<string>([
+  'restock', // SalesReturn.restock
+])
+
 function isBooleanField(camelName: string): boolean {
+  if (EXPLICIT_BOOLEAN_FIELDS.has(camelName)) return true
   return camelName.startsWith('is') && camelName.length > 2 &&
     camelName[2] === camelName[2].toUpperCase()
+}
+
+/**
+ * Strict boolean coercion. Accepts true/"true"/1/"1" → true,
+ * false/"false"/0/"0"/null/undefined/"" → false. Any other value falls back
+ * to the provided default (false by default). This is critical because
+ * `Boolean("false")` returns true (non-empty string is truthy) — the previous
+ * `Boolean(rawVal ?? false)` call corrupted SalesReturn.restock whenever a
+ * string "false" came through the wire from Dexie sync.
+ */
+function toBool(val: unknown, fallback = false): boolean {
+  if (val === true || val === 'true' || val === 1 || val === '1') return true
+  if (val === false || val === 'false' || val === 0 || val === '0') return false
+  if (val === null || val === undefined || val === '') return fallback
+  // Any other value — fall back to the default rather than guessing.
+  return fallback
 }
 
 function isDateField(camelName: string): boolean {
@@ -307,7 +349,11 @@ async function dynamicUpsert(
       // Nullable BigInt fields (saleId on Damage, originalPurchaseId, etc.)
       data[camelKey] = (rawVal === null || rawVal === '') ? null : toBigInt(rawVal)
     } else if (isBooleanField(camelKey)) {
-      data[camelKey] = Boolean(rawVal ?? false)
+      // Strict boolean coercion — see toBool() for the full value matrix.
+      // Critical: `Boolean("false")` returns true (non-empty string is
+      // truthy), so the previous `Boolean(rawVal ?? false)` corrupted
+      // SalesReturn.restock whenever Dexie sent the string "false".
+      data[camelKey] = toBool(rawVal)
     } else if (isDateField(camelKey)) {
       data[camelKey] = toDate(rawVal)
     } else if (isBusinessDateField(snakeKey)) {

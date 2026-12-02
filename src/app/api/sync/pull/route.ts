@@ -228,6 +228,23 @@ function safeStrNull(val: any): string | null {
   return String(val)
 }
 
+// ----------------------------------------------------------------------------
+// Strict boolean coercion — mirrors the toBool() helper in /api/sync/push.
+// Critical: `Boolean("false")` returns true (non-empty string is truthy), so
+// the previous `Boolean(pick(...))` calls corrupted boolean fields whenever a
+// raw SQL fallback returned stringified "false" / "true" values. The pick()
+// helper reads either the Prisma camelCase key OR the raw snake_case key
+// (when the safeQuery wrapper falls back to $queryRawUnsafe), and raw SQL
+// rows return integers (0/1) for Boolean columns in libSQL — but legacy or
+// migrated rows can still come back as strings, so we coerce strictly here.
+// ----------------------------------------------------------------------------
+function toBoolPull(val: unknown, fallback = false): boolean {
+  if (val === true || val === 'true' || val === 1 || val === '1') return true
+  if (val === false || val === 'false' || val === 0 || val === '0') return false
+  if (val === null || val === undefined || val === '') return fallback
+  return fallback
+}
+
 export async function GET() {
   // ---- Query all tables from Turso ----
   // Two-tier strategy:
@@ -465,8 +482,8 @@ export async function GET() {
     conversion_factor: safeNum(pick(p, 'conversionFactor', 'conversion_factor', 1), 1),
     pack_size: safeStrNull(pick(p, 'packSize', 'pack_size', null)) ?? undefined,
     // Loose Product flag — defaults to false for backward compat.
-    is_loose: Boolean(pick(p, 'isLoose', 'is_loose', false)),
-    is_deleted: Boolean(pick(p, 'isDeleted', 'is_deleted', false)),
+    is_loose: toBoolPull(pick(p, 'isLoose', 'is_loose', false)),
+    is_deleted: toBoolPull(pick(p, 'isDeleted', 'is_deleted', false)),
     purchase_rate_per_outer_unit: safeNum(pick(p, 'purchaseRatePerOuterUnit', 'purchase_rate_per_outer_unit', 0)),
     purchase_rate_per_piece: safeNum(pick(p, 'purchaseRatePerPiece', 'purchase_rate_per_piece', 0)),
     selling_rate_per_piece: safeNum(pick(p, 'sellingRatePerPiece', 'selling_rate_per_piece', 0)),
@@ -499,7 +516,7 @@ export async function GET() {
     gstin: safeStrNull(pick(c, 'gstin', 'gstin', null)) ?? undefined,
     opening_balance: safeNum(pick(c, 'openingBalance', 'opening_balance', 0)),
     bill_number: safeStrNull(pick(c, 'billNumber', 'bill_number', null)) ?? undefined,
-    is_deleted: Boolean(pick(c, 'isDeleted', 'is_deleted', false)),
+    is_deleted: toBoolPull(pick(c, 'isDeleted', 'is_deleted', false)),
     customer_type: safeStrNull(pick(c, 'customerType', 'customer_type', null)) ?? undefined,
     route: safeStrNull(pick(c, 'route', 'route', null)) ?? undefined,
     created_at: safeISO(pick(c, 'createdAt', 'created_at', null)),
@@ -528,7 +545,7 @@ export async function GET() {
     total_amount: safeNum(pick(p, 'totalAmount', 'total_amount', 0)),
     mfg_date: isoDateOnlyOrUndef(pick(p, 'mfgDate', 'mfg_date', null)),
     expiry_date: isoDateOnlyOrUndef(pick(p, 'expiryDate', 'expiry_date', null)),
-    is_deleted: Boolean(pick(p, 'isDeleted', 'is_deleted', false)),
+    is_deleted: toBoolPull(pick(p, 'isDeleted', 'is_deleted', false)),
     created_at: safeISO(pick(p, 'createdAt', 'created_at', null)),
     isSynced: true,
     synced_at: safeISONullable(pick(p, 'syncedAt', 'synced_at', null)),
@@ -551,7 +568,7 @@ export async function GET() {
     // Universal editable bill — optional flat ₹ discount. Old servers may
     // not have the column yet; default to 0 so Dexie always has a number.
     discount_amount: safeNum(pick(s, 'discountAmount', 'discount_amount', 0)),
-    is_deleted: Boolean(pick(s, 'isDeleted', 'is_deleted', false)),
+    is_deleted: toBoolPull(pick(s, 'isDeleted', 'is_deleted', false)),
     created_at: safeISO(pick(s, 'createdAt', 'created_at', null)),
     isSynced: true,
     synced_at: safeISONullable(pick(s, 'syncedAt', 'synced_at', null)),
@@ -580,7 +597,7 @@ export async function GET() {
       purchase_rate: safeNum(pick(si, 'purchaseRate', 'purchase_rate', 0)),
       item_profit: safeNum(pick(si, 'itemProfit', 'item_profit', 0)),
       item_margin_percent: safeNum(pick(si, 'itemMarginPercent', 'item_margin_percent', 0)),
-      is_deleted: Boolean(pick(si, 'isDeleted', 'is_deleted', false)),
+      is_deleted: toBoolPull(pick(si, 'isDeleted', 'is_deleted', false)),
       created_at: safeISO(pick(si, 'createdAt', 'created_at', null)),
       isSynced: true,
       synced_at: safeISONullable(pick(si, 'syncedAt', 'synced_at', null)),
@@ -714,7 +731,7 @@ export async function GET() {
       cgst: safeNum(pick(r, 'cgst', 'cgst', 0)),
       sgst: safeNum(pick(r, 'sgst', 'sgst', 0)),
       total_amount: safeNum(pick(r, 'totalAmount', 'total_amount', 0)),
-      restock: Boolean(pick(r, 'restock', 'restock', false)),
+      restock: toBoolPull(pick(r, 'restock', 'restock', false)),
       return_type: safeStrNull(pick(r, 'returnType', 'return_type', null)) ?? undefined,
       reason: safeStrNull(pick(r, 'reason', 'reason', null)) ?? undefined,
       created_at: safeISO(pick(r, 'createdAt', 'created_at', null)),
