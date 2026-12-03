@@ -69,6 +69,7 @@ import {
   CalendarDays,
 } from 'lucide-react'
 import type { Product } from '@/lib/db/dexie'
+import { useConfirm } from '@/components/erp/ConfirmDialog'
 
 // ----------------------------------------------------------------------------
 // Inventory · Real-time Stock Ledger with Day-Wise Movement & PDF Reports
@@ -132,6 +133,7 @@ export function Inventory() {
   const salesReturns = useSalesReturns()
   const settings = useSettings()
   const { toast } = useToast()
+  const confirm = useConfirm()
 
   const [search, setSearch] = useState('')
   const [tab, setTab] = useState<InvTab>('all')
@@ -369,13 +371,43 @@ export function Inventory() {
       }
 
       // ---- Backward reconciliation ----
+      // In All Time mode, the in-period movements ARE the full cumulative
+      // totals (because `inRange` returns true for all dates when fromDate
+      // and toDate are empty). So `periodPurchased = totalPurchased`, etc.
+      // We compute the TRUE initial opening stock so that for EVERY row:
+      //   Opening + Purchased − Sold − Dmg/Ret === Closing
+      // holds 100% accurately (no more "0 + 400 − 683 vs Closing" mismatch).
+      //
+      // Formula (derived by reversing the live stock from all movements):
+      //   initialOpening = liveStockPcs
+      //                   − totalPurchased
+      //                   + totalSold
+      //                   + totalDamaged
+      //                   + totalPurRet
+      //                   − totalSalesRet
+      //
+      // In date-range mode, the same formula applies but with post-period
+      // and in-period movements split — closingAtToDate reverses post-period
+      // movements from live, then openingAtFromDate reverses in-period
+      // movements from closingAtToDate.
       let closingAtToDate: number
       let openingAtFromDate: number
       if (isAllTime) {
-        // All Time: opening = 0 (seed), closing = live stock. Period = full
-        // cumulative (matches the existing InventoryRow fields).
+        // All Time: closing = live stock. Opening = reverse all cumulative
+        // movements. In All Time, period* === total* and post* = 0, so the
+        // general formula simplifies to:
+        //   openingAtFromDate = liveStockPcs − periodPurchased + periodSold
+        //                     + periodDamaged + periodPurRet − periodSalesRet
+        // (which equals liveStockPcs − totalPurchased + totalSold + totalDamaged
+        //  + totalPurRet − totalSalesRet since post* = 0).
         closingAtToDate = liveStockPcs
-        openingAtFromDate = 0
+        openingAtFromDate =
+          liveStockPcs -
+          periodPurchased +
+          periodSold +
+          periodDamaged +
+          periodPurRet -
+          periodSalesRet
       } else {
         closingAtToDate =
           liveStockPcs -
@@ -660,6 +692,19 @@ export function Inventory() {
             <Button
               variant="outline"
               onClick={async () => {
+                // Confirm before recomputing — this writes to every product
+                // row whose stock drifted, and queues sync updates.
+                const ok = await confirm({
+                  title: 'Recalculate Stock from Ledger?',
+                  description:
+                    'This recomputes every product\'s opening_stock_pcs from the net ledger math ' +
+                    '(purchased − sold − godownDamaged − purchaseReturned + salesReturned). ' +
+                    'Products whose computed stock differs from the current value will be ' +
+                    'updated and queued for sync to Turso. Negative stock is preserved ' +
+                    '(NOT clamped to 0) so "sell-first, buy-later" workflows stay accurate.',
+                  confirmLabel: 'Recalculate',
+                })
+                if (!ok) return
                 try {
                   const { InventoryService } = await import('@/lib/services/repository')
                   const result = await InventoryService.reconcileAllProductStock()
@@ -673,7 +718,7 @@ export function Inventory() {
                   toast({ title: 'Recalculate failed', description: String(e), variant: 'destructive' })
                 }
               }}
-              title="Recompute all product stock from net ledger math"
+              title="Recompute all product stock from net ledger math (purchased - sold - damaged + returns)"
             >
               <RefreshCw className="mr-1 h-4 w-4" /> Recalculate Stock
             </Button>
