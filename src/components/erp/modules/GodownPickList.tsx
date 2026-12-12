@@ -578,19 +578,52 @@ export function GodownPickList({
           </div>
         )}
 
-        {/* ---- Included bills list (toggleable) ---- */}
-        {includedSales.length > 0 && (
+        {/* ---- Invoice checklist (ALL filtered sales, with include/exclude) ----
+            We render the FULL filteredSales list (not just includedSales) so
+            the user can re-include an invoice after unchecking it. Excluded
+            invoices stay visible with a dashed border + line-through so they
+            can be toggled back on. The `includedSales` array (used for the
+            pick-list table + grand totals) is derived separately from the
+            excludedSaleIds set. */}
+        {filteredSales.length > 0 && (
           <div className="rounded-md border border-border bg-muted/20 p-3">
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Included Invoices ({includedSales.length} · click to exclude)
+                Invoices ({includedSales.length} included · {filteredSales.length - includedSales.length} excluded · click to toggle)
               </h4>
-              <span className="text-[11px] text-muted-foreground">
-                Total Dispatch Value: <strong className="text-foreground">{formatINR(grandTotals.totalAmount)}</strong>
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-muted-foreground">
+                  Total Dispatch Value: <strong className="text-foreground">{formatINR(grandTotals.totalAmount)}</strong>
+                </span>
+                {/* Select All: clear the excluded set so every invoice is included */}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => setExcludedSaleIds(new Set())}
+                  disabled={excludedSaleIds.size === 0}
+                  title="Include all filtered invoices"
+                >
+                  Select All
+                </Button>
+                {/* Reset: exclude every filtered invoice (quick way to start
+                    from scratch and only check the ones you want) */}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => {
+                    setExcludedSaleIds(new Set(filteredSales.map((s) => String(s.id))))
+                  }}
+                  disabled={excludedSaleIds.size === filteredSales.length}
+                  title="Exclude all filtered invoices"
+                >
+                  Reset
+                </Button>
+              </div>
             </div>
             <div className="grid grid-cols-1 gap-1 sm:grid-cols-2 lg:grid-cols-3">
-              {includedSales.map((s) => {
+              {filteredSales.map((s) => {
                 const cust = customerMap.get(String(s.customer_id))
                 const isExcluded = excludedSaleIds.has(String(s.id))
                 return (
@@ -598,7 +631,7 @@ export function GodownPickList({
                     key={s.id}
                     className={`flex cursor-pointer items-center gap-2 rounded border px-2 py-1 text-xs transition-colors ${
                       isExcluded
-                        ? 'border-dashed border-border bg-muted/30 opacity-50 line-through'
+                        ? 'border-dashed border-border bg-muted/30 opacity-60'
                         : 'border-border bg-card hover:bg-muted/40'
                     }`}
                   >
@@ -606,8 +639,12 @@ export function GodownPickList({
                       checked={!isExcluded}
                       onCheckedChange={() => toggleInvoice(String(s.id))}
                     />
-                    <span className="font-mono font-medium">{s.invoice_no}</span>
-                    <span className="truncate text-muted-foreground">{s.customer_name}</span>
+                    <span className={`font-mono font-medium ${isExcluded ? 'line-through text-muted-foreground' : ''}`}>
+                      {s.invoice_no}
+                    </span>
+                    <span className={`truncate ${isExcluded ? 'text-muted-foreground' : 'text-muted-foreground'}`}>
+                      {s.customer_name}
+                    </span>
                     <span className="ml-auto shrink-0 font-semibold">{formatINR(s.total_amount)}</span>
                   </label>
                 )

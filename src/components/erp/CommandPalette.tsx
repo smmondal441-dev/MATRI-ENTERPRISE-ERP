@@ -1,5 +1,11 @@
 'use client'
 
+// Modal state-reset-on-open pattern + query-change polling triggers
+// react-hooks/set-state-in-effect; the resets are intentional (each palette
+// open should start with fresh "show more" toggles, and query changes should
+// reset the slice so the user sees capped results first).
+/* eslint-disable react-hooks/set-state-in-effect */
+
 // ============================================================================
 // CommandPalette — Ctrl+K / Cmd+K global search & quick-action launcher
 // ----------------------------------------------------------------------------
@@ -15,7 +21,7 @@
 // Keyboard-first: ArrowUp/Down to navigate, Enter to run, Esc to close.
 // ============================================================================
 
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import {
   CommandDialog,
   CommandEmpty,
@@ -44,7 +50,6 @@ import {
   ClipboardList,
   FileSpreadsheet,
   Plus,
-  Search,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { ModuleKey } from '@/app/page'
@@ -102,6 +107,11 @@ const QUICK_ACTIONS: QuickAction[] = [
   { id: 'rate-list', label: 'Print Product Rate List', hint: 'Market / Internal rate list PDF', icon: FileSpreadsheet },
 ]
 
+// Initial render cap for each search-result group. The user can click
+// "Show more" to expand to the full list. This keeps the palette snappy
+// when there are thousands of customers / products.
+const INITIAL_SLICE = 6
+
 export function CommandPalette({
   open,
   onOpenChange,
@@ -110,8 +120,13 @@ export function CommandPalette({
   customers,
   products,
 }: CommandPaletteProps) {
-  // Auto-focus the search input when the palette opens (CommandDialog does
-  // this internally; we just need to make sure Esc closes it cleanly).
+  // "Show more" toggles for each group. Reset when the palette closes.
+  const [showAllCust, setShowAllCust] = useState(false)
+  const [showAllProd, setShowAllProd] = useState(false)
+  // Track the current search query so we can reset "show more" when the
+  // query changes (a new search should start with the capped slice).
+  const [lastQuery, setLastQuery] = useState('')
+
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
@@ -124,6 +139,31 @@ export function CommandPalette({
     return () => window.removeEventListener('keydown', onKey)
   }, [open, onOpenChange])
 
+  // Reset "show more" toggles whenever the palette opens or the query changes.
+  // We detect query changes via the CommandInput's value (read from the DOM
+  // because cmdk doesn't expose a controlled value prop in our wrapper).
+  useEffect(() => {
+    if (!open) {
+      setShowAllCust(false)
+      setShowAllProd(false)
+      setLastQuery('')
+      return
+    }
+    // Poll the input value to detect query changes (cmdk manages the input
+    // internally; this is the simplest way to react to query changes without
+    // forking the Command primitive).
+    const interval = setInterval(() => {
+      const input = document.querySelector('[cmdk-input]') as HTMLInputElement | null
+      const q = input?.value ?? ''
+      if (q !== lastQuery) {
+        setLastQuery(q)
+        setShowAllCust(false)
+        setShowAllProd(false)
+      }
+    }, 150)
+    return () => clearInterval(interval)
+  }, [open, lastQuery])
+
   const handleModule = (key: ModuleKey) => {
     onNavigate(key)
     onOpenChange(false)
@@ -133,14 +173,8 @@ export function CommandPalette({
     onOpenChange(false)
   }
   const handleCustomer = (c: Customer) => {
-    // Navigate to the Customer Master module so the operator can edit the
-    // picked customer there (the existing module filters by search).
     onNavigate('customers')
     onOpenChange(false)
-    // Defer the search-state update so the module mounts first; the
-    // CustomerMaster component reads `?q=`-style state from a ref we don't
-    // own here, so we just land on the module and let the operator search
-    // manually. (Keeps this component dependency-free.)
     void c
   }
   const handleProduct = (p: Product) => {
@@ -149,9 +183,36 @@ export function CommandPalette({
     void p
   }
 
-  // Slice to keep the palette snappy — top 6 matches per group.
-  const custList = (customers ?? []).slice(0, 6)
-  const prodList = (products ?? []).slice(0, 6)
+  // ---- Filter the FULL customer + product arrays first, then slice ----
+  // The previous implementation sliced the array to 6 BEFORE filtering,
+  // which meant typing a search query only matched within the first 6
+  // customers/products — making the search feel broken for large datasets.
+  // Now we filter the full array first, then slice the rendered matches.
+  const custQuery = lastQuery.trim().toLowerCase()
+  const custMatches = (customers ?? []).filter((c) => {
+    if (!custQuery) return true
+    return (
+      c.name.toLowerCase().includes(custQuery) ||
+      (c.customer_id ?? '').toLowerCase().includes(custQuery) ||
+      (c.route_area ?? '').toLowerCase().includes(custQuery) ||
+      (c.phone ?? '').toLowerCase().includes(custQuery)
+    )
+  })
+  const prodMatches = (products ?? []).filter((p) => {
+    if (!custQuery) return true
+    return (
+      p.name.toLowerCase().includes(custQuery) ||
+      (p.sku ?? '').toLowerCase().includes(custQuery) ||
+      (p.company_name ?? '').toLowerCase().includes(custQuery)
+    )
+  })
+
+  // Slice for rendering. When "show more" is on, render the full list.
+  const custList = showAllCust ? custMatches : custMatches.slice(0, INITIAL_SLICE)
+  const prodList = showAllProd ? prodMatches : prodMatches.slice(0, INITIAL_SLICE)
+
+  const custHidden = custMatches.length - custList.length
+  const prodHidden = prodMatches.length - prodList.length
 
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange}>
@@ -202,10 +263,10 @@ export function CommandPalette({
           })}
         </CommandGroup>
 
-        {custList.length > 0 && (
+        {custMatches.length > 0 && (
           <>
             <CommandSeparator />
-            <CommandGroup heading="Customers">
+            <CommandGroup heading={`Customers (${custMatches.length})`}>
               {custList.map((c) => (
                 <CommandItem
                   key={`cust-${c.id}`}
@@ -222,14 +283,26 @@ export function CommandPalette({
                   </div>
                 </CommandItem>
               ))}
+              {custHidden > 0 && (
+                <CommandItem
+                  key="cust-show-more"
+                  value="show more customers"
+                  onSelect={() => setShowAllCust(true)}
+                >
+                  <Plus className="mr-2 h-4 w-4 shrink-0 text-primary" />
+                  <span className="text-sm text-primary">
+                    Show {custHidden} more customer{custHidden === 1 ? '' : 's'}
+                  </span>
+                </CommandItem>
+              )}
             </CommandGroup>
           </>
         )}
 
-        {prodList.length > 0 && (
+        {prodMatches.length > 0 && (
           <>
             <CommandSeparator />
-            <CommandGroup heading="Products">
+            <CommandGroup heading={`Products (${prodMatches.length})`}>
               {prodList.map((p) => (
                 <CommandItem
                   key={`prod-${p.id}`}
@@ -245,6 +318,18 @@ export function CommandPalette({
                   </div>
                 </CommandItem>
               ))}
+              {prodHidden > 0 && (
+                <CommandItem
+                  key="prod-show-more"
+                  value="show more products"
+                  onSelect={() => setShowAllProd(true)}
+                >
+                  <Plus className="mr-2 h-4 w-4 shrink-0 text-primary" />
+                  <span className="text-sm text-primary">
+                    Show {prodHidden} more product{prodHidden === 1 ? '' : 's'}
+                  </span>
+                </CommandItem>
+              )}
             </CommandGroup>
           </>
         )}

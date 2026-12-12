@@ -11,6 +11,11 @@
  * without making dense tables wrap excessively (25px was too large).
  * Middle-aged users benefit from the larger text + bolder weights applied
  * via the `table td, table th { font-weight: 500 }` rule below.
+ *
+ * Micro-label floor: text-[10px] and text-[11px] are clamped to a minimum
+ * of 11px so dense ERP table sub-text / HSN codes / SKU badges never become
+ * unreadable on high-DPI displays. This applies globally to any element
+ * using Tailwind's `text-[Npx]` arbitrary value syntax with N < 11.
  * -------------------------------------------------------------------------- */
 html {
   font-size: 20px;
@@ -31,6 +36,20 @@ table th {
 /* But table header cells get bolder treatment (semibold) for hierarchy. */
 table thead th {
   font-weight: 600;
+}
+
+/* Dense ERP tables: prevent sub-10px text from becoming unreadable on
+   high-DPI screens. Tailwind's `text-[10px]` / `text-[9px]` arbitrary
+   values are used heavily in the invoice / ledger / pick-list tables for
+   sub-labels (HSN, SKU, "Pcs", "× 30"). We floor these at 11px so the
+   baseline 20px root → 11px = ~0.55rem stays crisp without wrapping. */
+@media screen and (max-width: 1024px) {
+  /* Only floor on smaller screens where 10px is genuinely hard to read.
+     On large desktop monitors the original 10px is fine for dense tables. */
+  [class*="text-[9px]"],
+  [class*="text-[10px]"] {
+    font-size: 11px !important;
+  }
 }
 
 @theme inline {

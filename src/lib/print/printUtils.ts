@@ -137,11 +137,12 @@ function buildTaxInvoiceHtml(
   const gstPercent = items[0]?.gst_percent ?? 0
   const gstHalfPct = gstPercent / 2
 
-  // Item rows
+  // Item rows — ALL interpolated values are escaped to prevent XSS / broken
+  // HTML when product names or HSN codes contain special characters.
   const itemRows = items.map((it) => `
     <tr>
       <td style="width:40%;">${escapeHtml(it.product_name)}</td>
-      <td style="width:12%;text-align:center;">${it.hsn_code}</td>
+      <td style="width:12%;text-align:center;">${escapeHtml(it.hsn_code)}</td>
       <td style="width:12%;text-align:right;">${formatNumber(it.quantity_pcs, 0)}</td>
       <td style="width:15%;text-align:right;">${formatINR(it.rate)}</td>
       <td style="width:21%;text-align:right;font-weight:500;">${formatINR(it.taxable_amount)}</td>
@@ -166,15 +167,15 @@ function buildTaxInvoiceHtml(
   <div class="center">
     <div class="memo-row text-10 bold uppercase">
       <span>TAX INVOICE</span>
-      <span>Date : ${formatDate(sale.date)}</span>
+      <span>Date : ${escapeHtml(formatDate(sale.date))}</span>
     </div>
-    <div class="mt05 text-xl uppercase">${STORE_NAME}</div>
-    <div class="mt1"><span class="subtitle-box">${STORE_SUBTITLE}</span></div>
-    <div class="mt1 text-9">${STORE_ADDRESS}</div>
+    <div class="mt05 text-xl uppercase">${escapeHtml(STORE_NAME)}</div>
+    <div class="mt1"><span class="subtitle-box">${escapeHtml(STORE_SUBTITLE)}</span></div>
+    <div class="mt1 text-9">${escapeHtml(STORE_ADDRESS)}</div>
     <div class="memo-row mt05 text-9" style="justify-content:center;">
-      <span><strong>GSTIN:</strong> ${STORE_GSTIN}</span>
+      <span><strong>GSTIN:</strong> ${escapeHtml(STORE_GSTIN)}</span>
       <span style="margin:0 4mm;">·</span>
-      <span><strong>Mobile:</strong> ${STORE_MOBILE}</span>
+      <span><strong>Mobile:</strong> ${escapeHtml(STORE_MOBILE)}</span>
     </div>
   </div>
 
@@ -183,11 +184,11 @@ function buildTaxInvoiceHtml(
     <div class="border-r-2 p1">
       <div><strong>Party Name :</strong> ${escapeHtml(partyName)}</div>
       <div><strong>Address :</strong> ${escapeHtml(partyAddress) || '—'}</div>
-      <div><strong>Party GST No. :</strong> ${partyGstin || '—'}</div>
+      <div><strong>Party GST No. :</strong> ${escapeHtml(partyGstin) || '—'}</div>
     </div>
     <div class="p1 r">
-      <div><strong>Invoice No. :</strong> <strong>${sale.invoice_no}</strong></div>
-      <div><strong>Invoice Date :</strong> ${formatDate(sale.date)}</div>
+      <div><strong>Invoice No. :</strong> <strong>${escapeHtml(sale.invoice_no)}</strong></div>
+      <div><strong>Invoice Date :</strong> ${escapeHtml(formatDate(sale.date))}</div>
     </div>
   </div>
 
@@ -211,7 +212,7 @@ function buildTaxInvoiceHtml(
   <!-- 4. CALCULATION + RUPEES IN WORDS -->
   <div class="memo-row mt1 text-10">
     <div class="pr1" style="flex:1;">
-      <strong>Rupees in words:</strong> <em>${amountToWords(sale.total_amount)}</em>
+      <strong>Rupees in words:</strong> <em>${escapeHtml(amountToWords(sale.total_amount))}</em>
     </div>
     <table class="totals-table">
       <tr><td class="bold">Total Amount</td><td class="r">${formatINR(sale.subtotal)}</td></tr>
@@ -225,12 +226,12 @@ function buildTaxInvoiceHtml(
   <div class="memo-grid-2 footer">
     <div>
       <div class="bold uppercase">Bank Details:</div>
-      <div>Bank Name &amp; Branch : ${BANK_NAME}</div>
-      <div>A/c Name : ${BANK_AC_NAME}, A/c No. : ${BANK_AC_NO}</div>
-      <div>IFSC Code : ${BANK_IFSC}</div>
+      <div>Bank Name &amp; Branch : ${escapeHtml(BANK_NAME)}</div>
+      <div>A/c Name : ${escapeHtml(BANK_AC_NAME)}, A/c No. : ${escapeHtml(BANK_AC_NO)}</div>
+      <div>IFSC Code : ${escapeHtml(BANK_IFSC)}</div>
     </div>
     <div class="r">
-      <div class="bold">For, ${STORE_NAME}</div>
+      <div class="bold">For, ${escapeHtml(STORE_NAME)}</div>
       <div style="margin-top:8mm;font-size:8px;">Authorised Signatory</div>
     </div>
   </div>
@@ -265,19 +266,19 @@ function buildThermalHtml(
 <body>
 <div class="invoice">
 
-  <div class="center bold" style="font-size:14px;">${STORE_NAME}</div>
-  <div class="center" style="font-size:9px;">${STORE_SUBTITLE}</div>
-  <div class="center mt1" style="font-size:9px;">${STORE_ADDRESS}</div>
-  <div class="center" style="font-size:9px;">GSTIN: ${STORE_GSTIN} · ${STORE_MOBILE}</div>
+  <div class="center bold" style="font-size:14px;">${escapeHtml(STORE_NAME)}</div>
+  <div class="center" style="font-size:9px;">${escapeHtml(STORE_SUBTITLE)}</div>
+  <div class="center mt1" style="font-size:9px;">${escapeHtml(STORE_ADDRESS)}</div>
+  <div class="center" style="font-size:9px;">GSTIN: ${escapeHtml(STORE_GSTIN)} · ${escapeHtml(STORE_MOBILE)}</div>
 
   <div class="dashed"></div>
   <div class="bold center" style="font-size:12px;">TAX INVOICE</div>
 
   <div class="mt1">
-    <div class="row"><span>Bill No:</span><span class="bold">${sale.invoice_no}</span></div>
-    <div class="row"><span>Date:</span><span>${formatDate(sale.date)}</span></div>
+    <div class="row"><span>Bill No:</span><span class="bold">${escapeHtml(sale.invoice_no)}</span></div>
+    <div class="row"><span>Date:</span><span>${escapeHtml(formatDate(sale.date))}</span></div>
     <div class="row"><span>Party:</span><span>${escapeHtml(partyName)}</span></div>
-    ${partyGstin ? `<div class="row"><span>GSTIN:</span><span>${partyGstin}</span></div>` : ''}
+    ${partyGstin ? `<div class="row"><span>GSTIN:</span><span>${escapeHtml(partyGstin)}</span></div>` : ''}
   </div>
 
   <div class="dashed"></div>
@@ -295,8 +296,8 @@ function buildThermalHtml(
   <div class="row bold" style="font-size:13px;"><span>TOTAL:</span><span>${formatINR(sale.total_amount)}</span></div>
 
   <div class="dashed"></div>
-  <div style="font-size:9px;">In Words: ${amountToWords(sale.total_amount)}</div>
-  <div class="center mt2" style="font-size:9px;">For ${STORE_NAME}</div>
+  <div style="font-size:9px;">In Words: ${escapeHtml(amountToWords(sale.total_amount))}</div>
+  <div class="center mt2" style="font-size:9px;">For ${escapeHtml(STORE_NAME)}</div>
   <div class="center" style="font-size:8px;margin-top:6mm;">Authorised Signatory</div>
   <div class="center mt2" style="font-size:8px;">*** Thank You ***</div>
 
@@ -307,6 +308,12 @@ function buildThermalHtml(
 
 // ----------------------------------------------------------------------------
 // printInvoiceInIframe — hidden iframe direct print
+// ----------------------------------------------------------------------------
+// Idempotent cleanup: the `afterprint` event and the 10s fallback timeout
+// can both fire (especially on Chrome where afterprint fires reliably but
+// the timeout still races it). A boolean guard ensures cleanup + onDone
+// only run once, preventing double-removal of the iframe and double-triggering
+// of the caller's onDone callback.
 // ----------------------------------------------------------------------------
 
 export function printInvoiceInIframe(
@@ -323,7 +330,13 @@ export function printInvoiceInIframe(
   iframe.style.left = '-9999px'
   document.body.appendChild(iframe)
 
+  // ---- Idempotent cleanup guard ----
+  // `cleaned` ensures the iframe is removed + onDone is called exactly once,
+  // even if both `afterprint` and the fallback timeout fire.
+  let cleaned = false
   const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
     try {
       document.body.removeChild(iframe)
     } catch {
@@ -373,12 +386,14 @@ ${html.replace(/<!DOCTYPE html>[\s\S]*?<body>/, '').replace(/<\/body>[\s\S]*?<\/
       })
     })
 
-    // Cleanup on afterprint event
+    // Cleanup on afterprint event — guarded by `cleaned` so the fallback
+    // timeout below can't double-fire.
     iframe.contentWindow?.addEventListener('afterprint', () => {
       setTimeout(cleanup, 200)
     })
 
-    // Fallback cleanup after 10s in case afterprint doesn't fire
+    // Fallback cleanup after 10s in case afterprint doesn't fire — guarded
+    // by `cleaned` so a late afterprint can't double-remove.
     setTimeout(cleanup, 10000)
   }
 
@@ -389,11 +404,18 @@ ${html.replace(/<!DOCTYPE html>[\s\S]*?<body>/, '').replace(/<\/body>[\s\S]*?<\/
 // ----------------------------------------------------------------------------
 // Helper: escape HTML special characters
 // ----------------------------------------------------------------------------
+// Escapes &, <, >, ", and ' so that customer names / addresses / GSTINs /
+// invoice numbers / item descriptions containing these characters don't
+// break the HTML structure or introduce XSS. Used in buildTaxInvoiceHtml,
+// buildThermalHtml, and buildInvoiceHtml (via the two layout builders).
+// ----------------------------------------------------------------------------
 
-function escapeHtml(text: string): string {
-  return text
+export function escapeHtml(text: unknown): string {
+  if (text == null) return ''
+  return String(text)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }

@@ -45,6 +45,7 @@ import {
 } from '@/components/ui/table'
 import { Checkbox } from '@/components/ui/checkbox'
 import { useToast } from '@/hooks/use-toast'
+import { useConfirm } from '@/components/erp/ConfirmDialog'
 import {
   Users,
   Plus,
@@ -87,6 +88,7 @@ const EMPTY: FormState = {
 export function CustomerMaster() {
   const customers = useCustomers()
   const { toast } = useToast()
+  const confirm = useConfirm()
   const [open, setOpen] = useState(false)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [form, setForm] = useState<FormState>(EMPTY)
@@ -203,9 +205,22 @@ export function CustomerMaster() {
   }
 
   const remove = async (c: Customer) => {
-    if (!confirm(`Delete customer "${c.name}"?`)) return
-    await CustomerService.remove(c.id!)
-    toast({ title: 'Customer deleted', description: c.name })
+    const ok = await confirm({
+      title: `Delete customer "${c.name}"?`,
+      description:
+        'This soft-deletes the customer and moves them to the Recycle Bin. ' +
+        'Historical sales and collections that reference this customer keep their ' +
+        'snapshots intact. Restore from the Recycle Bin to bring them back.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    })
+    if (!ok) return
+    try {
+      await CustomerService.remove(c.id!)
+      toast({ title: 'Customer deleted', description: c.name })
+    } catch (e) {
+      toast({ title: 'Delete failed', description: String(e), variant: 'destructive' })
+    }
   }
 
   // ---- Fix Serial Numbers ----
@@ -228,6 +243,13 @@ export function CustomerMaster() {
   }
 
   // ---- Auto-Fill Routes ----
+  // FIX: Previously this checked `c.route ?? c.route_area` which meant any
+  // customer whose `route_area` was non-empty was considered "already has a
+  // route" — even if the dedicated `route` field was genuinely empty. The
+  // spec says to check the raw `c.route` field only, so customers with a
+  // blank `route` but a non-blank `route_area` ARE candidates for auto-fill.
+  // Also added a preview step (ConfirmDialog showing the affected count +
+  // sample names) before writing, and try/catch error handling.
   const [autoFilling, setAutoFilling] = useState(false)
   const autoFillRoutes = async () => {
     setAutoFilling(true)
@@ -235,15 +257,41 @@ export function CustomerMaster() {
       const { db } = await import('@/lib/db/dexie')
       const { scheduleSync } = await import('@/lib/services/sync')
       const all = await db.customers.toArray()
+      // Check the RAW `route` field (not `route ?? route_area`). Only
+      // customers with a blank `route` AND a non-blank `route_area` are
+      // candidates for auto-fill.
       const toUpdate = all.filter((c) => {
-        const route = (c.route ?? c.route_area ?? '').trim()
+        const rawRoute = (c.route ?? '').trim()
         const addr = (c.route_area ?? '').trim()
-        return !route && addr.length > 0 && !c.is_deleted
+        return !rawRoute && addr.length > 0 && !c.is_deleted
       })
+
+      if (toUpdate.length === 0) {
+        toast({
+          title: 'No customers to update',
+          description: 'All customers with an address already have a route assigned.',
+        })
+        return
+      }
+
+      // ---- Preview: show affected customers in a ConfirmDialog ----
+      const sampleNames = toUpdate.slice(0, 5).map((c) => c.name).join(', ')
+      const moreCount = toUpdate.length - 5
+      const ok = await confirm({
+        title: `Auto-fill routes for ${toUpdate.length} customer(s)?`,
+        description:
+          `This will copy each customer's address into their dedicated "route" ` +
+          `field (title-cased, trimmed). Affected: ${sampleNames}` +
+          (moreCount > 0 ? ` … and ${moreCount} more.` : '') +
+          ' Changes are queued for sync to Turso.',
+        confirmLabel: 'Auto-fill',
+      })
+      if (!ok) return
+
+      // ---- Apply the update ----
       let count = 0
       for (const c of toUpdate) {
-        // Title-case the address, collapse extra spaces
-        const normalized = addrToTitleCase(c.route_area.trim())
+        const normalized = addrToTitleCase((c.route_area ?? '').trim())
         await db.customers.update(c.id!, {
           route: normalized,
           isSynced: false,
@@ -253,10 +301,8 @@ export function CustomerMaster() {
       }
       if (count > 0) scheduleSync('customers')
       toast({
-        title: count > 0 ? 'Routes auto-filled' : 'No customers to update',
-        description: count > 0
-          ? `${count} customer(s) updated with route from address. Queued for sync.`
-          : 'All customers with an address already have a route assigned.',
+        title: 'Routes auto-filled',
+        description: `${count} customer(s) updated with route from address. Queued for sync.`,
       })
     } catch (e) {
       toast({ title: 'Auto-fill failed', description: String(e), variant: 'destructive' })

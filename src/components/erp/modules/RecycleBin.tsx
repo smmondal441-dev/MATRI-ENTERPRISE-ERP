@@ -1,5 +1,10 @@
 'use client'
 
+// Async-data-loader useEffect pattern triggers react-hooks/set-state-in-effect;
+// the setLoading/setError/setItems calls inside the effect are the standard
+// way to sync React state with an async data source (Dexie live query).
+/* eslint-disable react-hooks/set-state-in-effect */
+
 // ============================================================================
 // RecycleBin — Soft Delete recovery UI
 // ----------------------------------------------------------------------------
@@ -7,9 +12,9 @@
 // Products, Customers, Sales, Purchases. Each item has a "Restore" button
 // (sets is_deleted = false + re-applies inventory math) and a "Hard Delete"
 // button (permanently removes the row).
-// ============================================================================
+// ----------------------------------------------------------------------------
 
-import { useState, useCallback } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import {
   ProductService,
   CustomerService,
@@ -33,23 +38,31 @@ import {
 } from '@/components/ui/table'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { useToast } from '@/hooks/use-toast'
-import { Recycle, RotateCcw, Trash2, Package, Users, Receipt, Truck } from 'lucide-react'
+import { useConfirm } from '@/components/erp/ConfirmDialog'
+import { Recycle, RotateCcw, Trash2, Package, Users, Receipt, Truck, AlertCircle } from 'lucide-react'
 import type { Product, Customer, Sale, Purchase } from '@/lib/db/dexie'
 
 export function RecycleBin() {
   const { toast } = useToast()
+  const confirm = useConfirm()
   const [refreshKey, setRefreshKey] = useState(0)
 
   const refresh = () => setRefreshKey((k) => k + 1)
 
-  // ---- Handlers ----
+  // ---- Handlers (use ConfirmDialog instead of window.confirm) ----
   const handleRestoreProduct = async (id: number) => {
     await ProductService.restore(id)
     toast({ title: 'Product restored' })
     refresh()
   }
   const handleHardDeleteProduct = async (id: number, name: string) => {
-    if (!confirm(`Permanently delete "${name}"? This cannot be undone.`)) return
+    const ok = await confirm({
+      title: `Permanently delete "${name}"?`,
+      description: 'This cannot be undone. The row will be permanently removed from the database.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    })
+    if (!ok) return
     await ProductService.hardDelete(id)
     toast({ title: 'Product permanently deleted' })
     refresh()
@@ -61,7 +74,13 @@ export function RecycleBin() {
     refresh()
   }
   const handleHardDeleteCustomer = async (id: number, name: string) => {
-    if (!confirm(`Permanently delete "${name}"? This cannot be undone.`)) return
+    const ok = await confirm({
+      title: `Permanently delete "${name}"?`,
+      description: 'This cannot be undone.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    })
+    if (!ok) return
     await CustomerService.hardDelete(id)
     toast({ title: 'Customer permanently deleted' })
     refresh()
@@ -73,7 +92,13 @@ export function RecycleBin() {
     refresh()
   }
   const handleHardDeleteSale = async (id: number, invoiceNo: string) => {
-    if (!confirm(`Permanently delete sale ${invoiceNo}? This cannot be undone.`)) return
+    const ok = await confirm({
+      title: `Permanently delete sale ${invoiceNo}?`,
+      description: 'This cannot be undone. The sale and its line items will be permanently removed.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    })
+    if (!ok) return
     await SaleService.hardDelete(id)
     toast({ title: 'Sale permanently deleted' })
     refresh()
@@ -85,7 +110,13 @@ export function RecycleBin() {
     refresh()
   }
   const handleHardDeletePurchase = async (id: number, billNo: string) => {
-    if (!confirm(`Permanently delete purchase ${billNo}? This cannot be undone.`)) return
+    const ok = await confirm({
+      title: `Permanently delete purchase ${billNo}?`,
+      description: 'This cannot be undone.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    })
+    if (!ok) return
     await PurchaseService.hardDelete(id)
     toast({ title: 'Purchase permanently deleted' })
     refresh()
@@ -171,28 +202,62 @@ export function RecycleBin() {
 }
 
 // ----------------------------------------------------------------------------
-// Sub-components — each loads its own deleted list via the service
+// Sub-components — each loads its own deleted list via a proper useEffect
+// hook with explicit loading / error / empty states. The `key` prop on each
+// sub-component (set by the parent via refreshKey) forces a clean remount
+// after any restore / hard-delete so the list refreshes reliably.
 // ----------------------------------------------------------------------------
+
+interface DeletedListProps<T> {
+  onRestore: (id: number) => Promise<void>
+  onHardDelete: (id: number, label: string) => Promise<void>
+}
+
+function useDeletedList<T>(
+  loader: () => Promise<T[]>,
+  deps: React.DependencyList
+): { items: T[]; loading: boolean; error: string | null; retry: () => void } {
+  const [items, setItems] = useState<T[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [retryCount, setRetryCount] = useState(0)
+
+  const retry = useCallback(() => setRetryCount((c) => c + 1), [])
+
+  useEffect(() => {
+    let cancelled = false
+    setLoading(true)
+    setError(null)
+    loader()
+      .then((rows) => {
+        if (cancelled) return
+        setItems(rows)
+        setLoading(false)
+      })
+      .catch((e) => {
+        if (cancelled) return
+        setError(String(e?.message ?? e))
+        setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [retryCount])
+
+  return { items, loading, error, retry }
+}
 
 function DeletedProducts({
   onRestore,
   onHardDelete,
-}: {
-  onRestore: (id: number) => Promise<void>
-  onHardDelete: (id: number, name: string) => Promise<void>
-}) {
-  const [items, setItems] = useState<Product[]>([])
-  const [loading, setLoading] = useState(true)
-
-  // Load on mount
-  useState(() => {
-    ProductService.listDeleted().then((rows) => {
-      setItems(rows)
-      setLoading(false)
-    })
-  })
+}: DeletedListProps<Product>) {
+  const { items, loading, error, retry } = useDeletedList(
+    () => ProductService.listDeleted(),
+    []
+  )
 
   if (loading) return <LoadingSpinner />
+  if (error) return <ErrorState error={error} onRetry={retry} />
   if (items.length === 0) return <EmptyBin label="Products" />
 
   return (
@@ -235,21 +300,14 @@ function DeletedProducts({
 function DeletedCustomers({
   onRestore,
   onHardDelete,
-}: {
-  onRestore: (id: number) => Promise<void>
-  onHardDelete: (id: number, name: string) => Promise<void>
-}) {
-  const [items, setItems] = useState<Customer[]>([])
-  const [loading, setLoading] = useState(true)
-
-  useState(() => {
-    CustomerService.listDeleted().then((rows) => {
-      setItems(rows)
-      setLoading(false)
-    })
-  })
+}: DeletedListProps<Customer>) {
+  const { items, loading, error, retry } = useDeletedList(
+    () => CustomerService.listDeleted(),
+    []
+  )
 
   if (loading) return <LoadingSpinner />
+  if (error) return <ErrorState error={error} onRetry={retry} />
   if (items.length === 0) return <EmptyBin label="Customers" />
 
   return (
@@ -292,21 +350,14 @@ function DeletedCustomers({
 function DeletedSales({
   onRestore,
   onHardDelete,
-}: {
-  onRestore: (id: number) => Promise<void>
-  onHardDelete: (id: number, invoiceNo: string) => Promise<void>
-}) {
-  const [items, setItems] = useState<Sale[]>([])
-  const [loading, setLoading] = useState(true)
-
-  useState(() => {
-    SaleService.listDeleted().then((rows) => {
-      setItems(rows)
-      setLoading(false)
-    })
-  })
+}: DeletedListProps<Sale>) {
+  const { items, loading, error, retry } = useDeletedList(
+    () => SaleService.listDeleted(),
+    []
+  )
 
   if (loading) return <LoadingSpinner />
+  if (error) return <ErrorState error={error} onRetry={retry} />
   if (items.length === 0) return <EmptyBin label="Sales" />
 
   return (
@@ -351,21 +402,14 @@ function DeletedSales({
 function DeletedPurchases({
   onRestore,
   onHardDelete,
-}: {
-  onRestore: (id: number) => Promise<void>
-  onHardDelete: (id: number, billNo: string) => Promise<void>
-}) {
-  const [items, setItems] = useState<Purchase[]>([])
-  const [loading, setLoading] = useState(true)
-
-  useState(() => {
-    PurchaseService.listDeleted().then((rows) => {
-      setItems(rows)
-      setLoading(false)
-    })
-  })
+}: DeletedListProps<Purchase>) {
+  const { items, loading, error, retry } = useDeletedList(
+    () => PurchaseService.listDeleted(),
+    []
+  )
 
   if (loading) return <LoadingSpinner />
+  if (error) return <ErrorState error={error} onRetry={retry} />
   if (items.length === 0) return <EmptyBin label="Purchases" />
 
   return (
@@ -414,6 +458,21 @@ function LoadingSpinner() {
     <div className="flex h-20 items-center justify-center text-sm text-muted-foreground">
       <div className="h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent" />
       <span className="ml-2">Loading deleted items...</span>
+    </div>
+  )
+}
+
+function ErrorState({ error, onRetry }: { error: string; onRetry: () => void }) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-3 py-8 text-center">
+      <AlertCircle className="h-8 w-8 text-destructive" />
+      <div>
+        <div className="text-sm font-semibold text-destructive">Failed to load</div>
+        <div className="mt-1 max-w-md text-xs text-muted-foreground">{error}</div>
+      </div>
+      <Button variant="outline" size="sm" onClick={onRetry}>
+        <RotateCcw className="mr-1 h-3.5 w-3.5" /> Retry
+      </Button>
     </div>
   )
 }
