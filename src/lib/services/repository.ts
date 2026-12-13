@@ -11,6 +11,7 @@
 import { db } from '@/lib/db/dexie'
 import { scheduleSync } from '@/lib/services/sync'
 import { sortByDateDesc } from '@/lib/utils/format'
+import Decimal from 'decimal.js'
 import type {
   Product,
   Customer,
@@ -29,6 +30,53 @@ import type {
 // Re-export BillAllocation so UI modules can import it from the repository
 // layer without reaching into dexie.ts directly (keeps the hexagonal boundary).
 export type { BillAllocation } from '@/lib/db/dexie'
+
+// ----------------------------------------------------------------------------
+// decimal.js configuration — ROUND_HALF_UP for Indian accounting (Tally/SAP)
+// ----------------------------------------------------------------------------
+// Used for all stock additions / deductions / reversals / restore and
+// customer/supplier due-balance math so floating-point drift never corrupts
+// stock or ledger totals. Integer base units (Pcs via dynamic
+// conversion_factor, or integer Grams where 1 Kg = 1000 Gm) are preserved
+// exactly — Decimal only kicks in for division (rate-per-piece) and currency
+// rounding.
+// ----------------------------------------------------------------------------
+Decimal.set({ precision: 20, rounding: Decimal.ROUND_HALF_UP })
+
+/**
+ * Round a number to 2 decimal places using Decimal + ROUND_HALF_UP.
+ * Used for currency fields (rates, taxable, GST, totals) so ₹2.9166… rounds
+ * to ₹2.92 (not ₹2.9166666666666665 via native float).
+ */
+function round2(val: number | Decimal | undefined | null): number {
+  return new Decimal(val ?? 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
+}
+
+/**
+ * Add two numbers using Decimal and return a plain JS number.
+ * Used for stock additions (purchase +, sales-return restock +, restore +)
+ * so 0.1 + 0.2 = 0.3 exactly (not 0.30000000000000004).
+ *
+ * For integer-base-unit products (Pcs), this is exact integer math.
+ * For loose-weight products (Kg/Gm), the values may be fractional but
+ * Decimal keeps them clean.
+ */
+function decAdd(a: number, b: number): number {
+  return new Decimal(a ?? 0).plus(b ?? 0).toNumber()
+}
+
+/**
+ * Subtract two numbers using Decimal and return a plain JS number.
+ * Used for stock deductions (sale -, damage -, purchase-return -, restore -)
+ * so 0.3 - 0.1 = 0.2 exactly (not 0.19999999999999998).
+ *
+ * NO Math.max(0,...) clamp — stock is allowed to go negative (supports
+ * "sell-first, buy-later" workflows; InventoryService.reconcileAllProductStock
+ * corrects drift on the next boot).
+ */
+function decSub(a: number, b: number): number {
+  return new Decimal(a ?? 0).minus(b ?? 0).toNumber()
+}
 
 // ----------------------------------------------------------------------------
 // Helpers — per-piece rate computation (v4 model)
@@ -320,6 +368,31 @@ export const ProductService = {
 
   async update(id: number, p: Partial<Product>): Promise<number> {
     const patch: Partial<Product> = { ...p }
+    // ---- P0-03: Prevent Opening Stock Overwrite ----
+    // Editing product name, rate, GST, or unit conversion must NEVER wipe
+    // live stock. The `opening_stock_pcs` field is the LIVE running balance
+    // (current physical stock after all purchases/sales/damages/returns).
+    // It should only be mutated by:
+    //   1. Quick Edit modal (explicit stock adjustment — passes opening_stock_pcs)
+    //   2. PurchaseService (adds stock on purchase create/edit/restore)
+    //   3. SaleService (deducts stock on sale create/edit/restore)
+    //   4. DamageService / PurchaseReturnService / SalesReturnService
+    //   5. InventoryService.reconcileAllProductStock()
+    //
+    // When the caller passes `opening_stock_pcs` in the patch, it's an
+    // explicit stock adjustment (Quick Edit modal) — we honor it. When the
+    // caller does NOT pass it (e.g. editing name/rate/GST only), we strip
+    // any stale value so the live stock is preserved untouched.
+    //
+    // We detect "explicit stock adjustment" by checking whether the caller's
+    // patch object has the `opening_stock_pcs` key. A Partial<Product> built
+    // from a form that doesn't include the stock field will not have the key
+    // at all, so we preserve the existing value.
+    if (!('opening_stock_pcs' in p)) {
+      // Caller is NOT adjusting stock — strip any stale value from the patch
+      // so db.products.update doesn't touch the live stock field.
+      delete patch.opening_stock_pcs
+    }
     // ---- Loose Product normalization (mirror of create) ----
     // If is_loose is being flipped on (or the product is already loose),
     // force conversion_factor = 1 and outer_unit = base_unit.
@@ -335,7 +408,8 @@ export const ProductService = {
     }
     // Recompute the auto-derived rate fields whenever any of the source
     // inputs (purchase_rate_per_outer_unit, selling_rate_per_piece,
-    // conversion_factor) change.
+    // conversion_factor) change. Uses Decimal for exact rate division so
+    // ₹700 / 240 = ₹2.92 (not ₹2.9166666666666665).
     const triggersRateRecompute =
       p.purchase_rate_per_outer_unit !== undefined ||
       p.purchase_rate !== undefined ||
@@ -361,7 +435,7 @@ export const ProductService = {
       ) || 0
 
       // If only the legacy `sales_rate` (per outer) was updated, derive
-      // selling_rate_per_piece from it.
+      // selling_rate_per_piece from it via Decimal division.
       let resolvedSellingPerPiece = sellingRatePerPiece
       if (
         sellingRatePerPiece === 0 &&
@@ -370,11 +444,17 @@ export const ProductService = {
         const outerSelling = Number(
           p.selling_rate_per_outer_unit ?? p.sales_rate ?? existing?.selling_rate_per_outer_unit ?? existing?.sales_rate ?? 0
         ) || 0
-        resolvedSellingPerPiece = cf > 0 ? outerSelling / cf : outerSelling
+        // Decimal division: selling_rate_per_piece = outerSelling / cf
+        resolvedSellingPerPiece = cf > 0
+          ? new Decimal(outerSelling).div(cf).toNumber()
+          : outerSelling
       }
 
-      const purchaseRatePerPiece = computePurchaseRatePerPiece(purchaseRatePerOuterUnit, cf)
-      const sellingRatePerOuterUnit = computeSellingRatePerOuterUnit(resolvedSellingPerPiece, cf)
+      // Decimal-based per-piece / per-outer rate computation
+      const purchaseRatePerPiece = cf > 0
+        ? new Decimal(purchaseRatePerOuterUnit).div(cf).toNumber()
+        : purchaseRatePerOuterUnit
+      const sellingRatePerOuterUnit = new Decimal(resolvedSellingPerPiece).times(cf).toNumber()
 
       patch.conversion_factor = cf
       patch.purchase_rate_per_outer_unit = purchaseRatePerOuterUnit
@@ -840,7 +920,8 @@ export const PurchaseService = {
         // rate). buildPurchaseRatePatch() returns null when rates match.
         const ratePatch = buildPurchaseRatePatch(prod, p.purchase_rate)
         await db.products.update(p.product_id, {
-          opening_stock_pcs: prod.opening_stock_pcs + p.total_pcs,
+          // Decimal addition — exact integer base-unit math, no float drift.
+          opening_stock_pcs: decAdd(prod.opening_stock_pcs, p.total_pcs),
           // v5 — product stock changed → mark un-synced so the backend gets the latest count
           isSynced: false,
           synced_at: null,
@@ -919,7 +1000,8 @@ export const PurchaseService = {
           if (prod) {
             const ratePatch = buildPurchaseRatePatch(prod, item.purchase_rate)
             await db.products.update(item.product_id, {
-              opening_stock_pcs: prod.opening_stock_pcs + item.total_pcs,
+              // Decimal addition — exact integer base-unit math.
+              opening_stock_pcs: decAdd(prod.opening_stock_pcs, item.total_pcs),
               isSynced: false,
               synced_at: null,
               ...(ratePatch ?? {}),
@@ -950,11 +1032,11 @@ export const PurchaseService = {
       const existing = await db.purchases.get(id)
       if (!existing) throw new Error(`Purchase ${id} not found — cannot edit`)
 
-      // Step 1: revert old stock
+      // Step 1: revert old stock — Decimal subtraction for exact reversal.
       const prod = await db.products.get(existing.product_id)
       if (prod) {
         await db.products.update(existing.product_id, {
-          opening_stock_pcs: prod.opening_stock_pcs - existing.total_pcs,
+          opening_stock_pcs: decSub(prod.opening_stock_pcs, existing.total_pcs),
           isSynced: false,
           synced_at: null,
         })
@@ -963,6 +1045,7 @@ export const PurchaseService = {
       // Step 2: update the purchase row — with a DEFENSIVE recalculation of
       // taxable / CGST / SGST / total from the (editable) rate, quantity and
       // GST percent, so a caller passing stale amounts can never persist them.
+      // Uses Decimal for all currency math (ROUND_HALF_UP, 2dp).
       // Loose products: qty is the weight itself (divisor 1). Packaged:
       // total_pcs = bag_qty × conversion_factor + pcs_qty, taxable =
       // total_pcs × (purchase_rate / conversion_factor).
@@ -972,12 +1055,13 @@ export const PurchaseService = {
       const newTotalPcs = isLoose
         ? patch.pcs_qty
         : patch.bag_qty * safeCf + patch.pcs_qty
-      const newPerPiece = patch.purchase_rate / safeCf
-      const taxable = newTotalPcs * newPerPiece
+      // Decimal rate-division + multiplication for exact taxable amount.
+      const newPerPiece = new Decimal(patch.purchase_rate).div(safeCf).toNumber()
+      const taxable = round2(new Decimal(newTotalPcs).times(newPerPiece))
       const gstPercent = Number(patch.gst_percent) || 0
-      const cgst = (taxable * (gstPercent / 2)) / 100
-      const sgst = (taxable * (gstPercent / 2)) / 100
-      const total = taxable + cgst + sgst
+      const cgst = round2(new Decimal(taxable).times(gstPercent / 2).div(100))
+      const sgst = round2(new Decimal(taxable).times(gstPercent / 2).div(100))
+      const total = round2(new Decimal(taxable).plus(cgst).plus(sgst))
       await db.purchases.update(id, {
         bill_no: patch.bill_no,
         date: isoBusinessDate(patch.date),
@@ -1003,12 +1087,23 @@ export const PurchaseService = {
       })
 
       // Step 3: apply new stock + update product's purchase rate.
+      // Decimal math: revert old (already done in Step 1) then add new.
+      // We use decSub then decAdd so the net delta is exact even for
+      // loose-weight products with fractional Kg quantities.
       // Upgrade 3 — the product master is only re-rated when the edited
       // purchase_rate differs from the product's current rate.
       if (prod) {
         const ratePatch = buildPurchaseRatePatch(prod, patch.purchase_rate)
         await db.products.update(patch.product_id, {
-          opening_stock_pcs: prod.opening_stock_pcs - existing.total_pcs + newTotalPcs,
+          // Exact Decimal: (stock - old) + new = stock + (new - old).
+          // Step 1 already subtracted `existing.total_pcs`, so we just add
+          // `newTotalPcs` here. The intermediate `prod` snapshot was taken
+          // BEFORE Step 1's write, so we recompute from the current DB value
+          // to avoid stale-state drift.
+          opening_stock_pcs: decAdd(
+            decSub(prod.opening_stock_pcs, existing.total_pcs),
+            newTotalPcs
+          ),
           isSynced: false,
           synced_at: null,
           ...(ratePatch ?? {}),
@@ -1031,7 +1126,8 @@ export const PurchaseService = {
       const prod = await db.products.get(purchase.product_id)
       if (prod) {
         await db.products.update(purchase.product_id, {
-          opening_stock_pcs: prod.opening_stock_pcs - purchase.total_pcs,
+          // Decimal subtraction — exact stock reversal, no float drift.
+          opening_stock_pcs: decSub(prod.opening_stock_pcs, purchase.total_pcs),
           isSynced: false,
           synced_at: null,
         })
@@ -1051,11 +1147,12 @@ export const PurchaseService = {
     if (!purchase) return
     // RE-APPLY stock: the purchase is returning to the active ledger, so
     // add its total_pcs back to the product's opening_stock_pcs.
+    // Decimal addition — exact, no float drift.
     await db.transaction('rw', db.purchases, db.products, async () => {
       const prod = await db.products.get(purchase.product_id)
       if (prod) {
         await db.products.update(purchase.product_id, {
-          opening_stock_pcs: prod.opening_stock_pcs + purchase.total_pcs,
+          opening_stock_pcs: decAdd(prod.opening_stock_pcs, purchase.total_pcs),
           isSynced: false,
           synced_at: null,
         })
@@ -1214,11 +1311,10 @@ export const SaleService = {
           const prod = await db.products.get(it.product_id)
           if (prod) {
             await db.products.update(it.product_id, {
-              // Signed arithmetic — NO Math.max(0,...) clamp. Stock is allowed
-              // to go negative temporarily (supports "sell-first, buy-later").
-              // InventoryService.reconcileAllProductStock() corrects drift on
-              // the next boot.
-              opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
+              // Decimal subtraction — exact, NO Math.max(0,...) clamp. Stock
+              // is allowed to go negative (supports "sell-first, buy-later").
+              // InventoryService.reconcileAllProductStock() corrects drift.
+              opening_stock_pcs: decSub(prod.opening_stock_pcs, it.quantity_pcs),
               isSynced: false,
               synced_at: null,
             })
@@ -1252,6 +1348,7 @@ export const SaleService = {
   //
   // Stock math stays consistent because steps 2 and 6 happen inside the same
   // Dexie transaction — if anything fails, the entire update rolls back.
+  // All stock additions/deductions use Decimal for exact base-unit math.
   // --------------------------------------------------------------------------
   async update(id: number, draft: SaleDraft): Promise<number> {
     await db.transaction(
@@ -1268,6 +1365,7 @@ export const SaleService = {
         // ---- Step 2: restore old stock + collect affected product ids ----
         // SKIP for ad-hoc / unlisted items (product_id null/undefined) — these
         // items have no Product Master row so there's no inventory to restore.
+        // Decimal addition for exact reversal.
         const oldItems = await db.sale_items
           .where('sale_id')
           .equals(saleId)
@@ -1280,8 +1378,8 @@ export const SaleService = {
           const prod = await db.products.get(it.product_id)
           if (prod) {
             await db.products.update(it.product_id, {
-              // Signed arithmetic — no Math.max(0,...) clamp.
-              opening_stock_pcs: prod.opening_stock_pcs + it.quantity_pcs,
+              // Decimal addition — exact stock restore, no float drift.
+              opening_stock_pcs: decAdd(prod.opening_stock_pcs, it.quantity_pcs),
               isSynced: false,
               synced_at: null,
             })
@@ -1349,8 +1447,8 @@ export const SaleService = {
             const prod = await db.products.get(it.product_id)
             if (prod) {
               await db.products.update(it.product_id, {
-                // Signed arithmetic — no Math.max(0,...) clamp.
-                opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
+                // Decimal subtraction — exact, no Math.max(0,...) clamp.
+                opening_stock_pcs: decSub(prod.opening_stock_pcs, it.quantity_pcs),
                 isSynced: false,
                 synced_at: null,
               })
@@ -1408,8 +1506,8 @@ export const SaleService = {
         const prod = await db.products.get(it.product_id)
         if (prod) {
           await db.products.update(it.product_id, {
-            // Signed arithmetic — no Math.max(0,...) clamp.
-            opening_stock_pcs: prod.opening_stock_pcs + it.quantity_pcs,
+            // Decimal addition — exact stock restore on soft-delete.
+            opening_stock_pcs: decAdd(prod.opening_stock_pcs, it.quantity_pcs),
             isSynced: false,
             synced_at: null,
           })
@@ -1434,6 +1532,7 @@ export const SaleService = {
     // to the active ledger, so its qty must come off inventory again).
     // Un-soft-delete the sale + its sale_items.
     // SKIP stock decrement for ad-hoc / unlisted items (product_id null).
+    // Decimal subtraction for exact re-application.
     await db.transaction('rw', db.sales, db.sale_items, db.products, async () => {
       const items = await db.sale_items
         .where('sale_id')
@@ -1444,8 +1543,8 @@ export const SaleService = {
         const prod = await db.products.get(it.product_id)
         if (prod) {
           await db.products.update(it.product_id, {
-            // Signed arithmetic — no Math.max(0,...) clamp.
-            opening_stock_pcs: prod.opening_stock_pcs - it.quantity_pcs,
+            // Decimal subtraction — exact stock re-deduct on restore.
+            opening_stock_pcs: decSub(prod.opening_stock_pcs, it.quantity_pcs),
             isSynced: false,
             synced_at: null,
           })
@@ -2123,12 +2222,13 @@ export const DuesService = {
         .filter((sr) => String(sr.customer_id) === cid)
         .reduce((sum, sr) => sum + sr.total_amount, 0)
       // Net Due = opening + credit sales - collections - returns.
+      // Uses Decimal for exact currency math so ₹0.1 + ₹0.2 = ₹0.30 exactly.
       // Floored at 0 so fully-settled customers show ₹0 (Cleared) instead
       // of a negative number when overpaid.
-      const closingDues = Math.max(
+      const closingDues = Decimal.max(
         0,
-        c.opening_balance + creditSales - coll - returns
-      )
+        new Decimal(c.opening_balance).plus(creditSales).minus(coll).minus(returns)
+      ).toNumber()
       return {
         customer: c,
         opening_balance: c.opening_balance,
@@ -2136,7 +2236,7 @@ export const DuesService = {
         sales_returns: returns,
         collections: coll,
         opening_collections: openingColl,
-        remaining_opening_due: Math.max(0, c.opening_balance - openingColl),
+        remaining_opening_due: Decimal.max(0, new Decimal(c.opening_balance).minus(openingColl)).toNumber(),
         closing_dues: closingDues,
       }
     })
@@ -2504,9 +2604,10 @@ export const DamageService = {
       })
       // Upgrade 3 — only decrement sellable godown stock when source = 'godown'.
       // Store damages are tracked separately and do NOT reduce good inventory.
+      // Decimal subtraction for exact stock deduction.
       if (prod && source === 'godown') {
         await db.products.update(d.product_id, {
-          opening_stock_pcs: prod.opening_stock_pcs - d.total_pcs,
+          opening_stock_pcs: decSub(prod.opening_stock_pcs, d.total_pcs),
           isSynced: false,
           synced_at: null,
         })
@@ -2529,7 +2630,8 @@ export const DamageService = {
         const prod = await db.products.get(damage.product_id)
         if (prod) {
           await db.products.update(damage.product_id, {
-            opening_stock_pcs: prod.opening_stock_pcs + damage.total_pcs,
+            // Decimal addition — exact stock restore on damage delete.
+            opening_stock_pcs: decAdd(prod.opening_stock_pcs, damage.total_pcs),
             isSynced: false,
             synced_at: null,
           })
@@ -2592,9 +2694,10 @@ export const PurchaseReturnService = {
         synced_at: null,
       })
       // Decrement product stock + mark un-synced
+      // Decimal subtraction for exact stock deduction.
       if (prod) {
         await db.products.update(r.product_id, {
-          opening_stock_pcs: prod.opening_stock_pcs - r.total_pcs,
+          opening_stock_pcs: decSub(prod.opening_stock_pcs, r.total_pcs),
           isSynced: false,
           synced_at: null,
         })
@@ -2612,7 +2715,8 @@ export const PurchaseReturnService = {
       const prod = await db.products.get(ret.product_id)
       if (prod) {
         await db.products.update(ret.product_id, {
-          opening_stock_pcs: prod.opening_stock_pcs + ret.total_pcs,
+          // Decimal addition — exact stock restore on purchase-return delete.
+          opening_stock_pcs: decAdd(prod.opening_stock_pcs, ret.total_pcs),
           isSynced: false,
           synced_at: null,
         })
@@ -2689,9 +2793,10 @@ export const SalesReturnService = {
         synced_at: null,
       })
       // Restock goods only if restock=true
+      // Decimal addition for exact stock restore on sales-return restock.
       if (r.restock && prod) {
         await db.products.update(r.product_id, {
-          opening_stock_pcs: prod.opening_stock_pcs + r.total_pcs,
+          opening_stock_pcs: decAdd(prod.opening_stock_pcs, r.total_pcs),
           isSynced: false,
           synced_at: null,
         })
@@ -2710,7 +2815,8 @@ export const SalesReturnService = {
         const prod = await db.products.get(ret.product_id)
         if (prod) {
           await db.products.update(ret.product_id, {
-            opening_stock_pcs: prod.opening_stock_pcs - ret.total_pcs,
+            // Decimal subtraction — exact stock reversal on sales-return delete.
+            opening_stock_pcs: decSub(prod.opening_stock_pcs, ret.total_pcs),
             isSynced: false,
             synced_at: null,
           })

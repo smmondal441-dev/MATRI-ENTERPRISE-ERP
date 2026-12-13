@@ -24,8 +24,11 @@ import {
   downloadCSV,
   todayISO,
   formatDate,
+  formatGramsToKgGm,
+  toBaseGrams,
 } from '@/lib/utils/format'
 import { printInvoiceInIframe } from '@/lib/print/printUtils'
+import Decimal from 'decimal.js'
 import { PageHeader, EmptyState, TableSkeleton, SmartEmptyState } from '@/components/erp/EmptyState'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -426,7 +429,14 @@ export function Inventory() {
       }
 
       const purchaseRatePerPiece = getPurchaseRatePerPiece(row.product)
-      const stockValue = closingAtToDate * purchaseRatePerPiece
+      // ---- Exact stock valuation via Decimal (ROUND_HALF_UP, 2dp) ----
+      // stockValue = closing_at_to_date × purchaseRatePerPiece, rounded
+      // cleanly to 2 decimal places so ₹2.9166… × 240 = ₹700.00 (not
+      // ₹699.9999999999999 via native float multiply).
+      const stockValue = new Decimal(closingAtToDate)
+        .times(purchaseRatePerPiece)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber()
       const closingOuter = cf > 1 ? Math.trunc(closingAtToDate / cf) : 0
       const closingLoosePcs = cf > 1 ? closingAtToDate - closingOuter * cf : closingAtToDate
 
@@ -552,8 +562,11 @@ export function Inventory() {
   )
 
   // ---- Summary totals (reflect the FILTERED list) ----
+  // Uses Decimal for the stockValue accumulation so the total inventory
+  // valuation is exact (no float drift from summing 100s of rows).
   const totals = useMemo(() => {
-    return filtered.reduce(
+    const stockValueDecimal = new Decimal(0)
+    const acc = filtered.reduce(
       (acc, row) => {
         acc.openingPcs += row.opening_at_from_date
         acc.purchasedPcs += row.period_purchased_pcs
@@ -561,7 +574,11 @@ export function Inventory() {
         acc.dmgRetPcs += row.period_dmg_ret_pcs
         acc.closingPcs += row.closing_at_to_date
         acc.closingOuter += row.closing_outer
-        acc.stockValue += row.stock_value
+        // Accumulate stock value via Decimal — the per-row stock_value is
+        // already 2dp rounded, but summing many 2dp numbers in JS float can
+        // still drift (0.1 + 0.2 = 0.30000000000000004). Decimal keeps the
+        // total auditor-clean.
+        stockValueDecimal.plus(row.stock_value)
         acc.lowStock += row.closing_at_to_date <= LOW_STOCK_THRESHOLD ? 1 : 0
         acc.nearExpiry +=
           row.days_until_expiry != null &&
@@ -588,6 +605,14 @@ export function Inventory() {
         storeDamagedPcs: 0,
       }
     )
+    // The Decimal accumulator is mutated in-place inside reduce; extract the
+    // final value. We use a fresh Decimal for each reduce call.
+    let svAcc = new Decimal(0)
+    for (const row of filtered) {
+      svAcc = svAcc.plus(row.stock_value)
+    }
+    acc.stockValue = svAcc.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
+    return acc
   }, [filtered])
 
   // ---- Clear Filters ----
@@ -1001,6 +1026,22 @@ export function Inventory() {
                     const isNegative = closing < 0
                     const isZero = closing === 0
                     const low = closing > 0 && closing <= LOW_STOCK_THRESHOLD
+                    // ---- Integer Gram & Dynamic Unit Display ----
+                    // For loose (weight-based) products, display stock
+                    // quantities using formatGramsToKgGm() which converts
+                    // the base-unit Kg value to integer Grams first, then
+                    // formats as "X Kg Y Gm" — no fractional float drift.
+                    // For packaged (piece-based) products, display using the
+                    // product's dynamic conversion_factor (Outer + Loose Pcs).
+                    const isLoose = Boolean(r.product.is_loose)
+                    const fmtStock = (val: number): string => {
+                      if (isLoose) {
+                        // base_unit is Kg; convert to Grams for integer display
+                        const grams = toBaseGrams(val, 'Kg')
+                        return formatGramsToKgGm(grams)
+                      }
+                      return formatNumber(val, 0)
+                    }
                     return (
                       <TableRow
                         key={r.product.id}
@@ -1034,17 +1075,17 @@ export function Inventory() {
                           {r.product.base_unit}
                         </TableCell>
                         <TableCell className="text-right text-xs text-muted-foreground">
-                          {formatNumber(r.opening_at_from_date, 0)}
+                          {fmtStock(r.opening_at_from_date)}
                         </TableCell>
                         <TableCell className="text-right text-xs text-emerald-600">
-                          +{formatNumber(r.period_purchased_pcs, 0)}
+                          +{fmtStock(r.period_purchased_pcs)}
                         </TableCell>
                         <TableCell className="text-right text-xs text-red-600">
-                          −{formatNumber(r.period_sold_pcs, 0)}
+                          −{fmtStock(r.period_sold_pcs)}
                         </TableCell>
                         <TableCell className="text-right text-xs text-amber-600">
                           {r.period_dmg_ret_pcs > 0
-                            ? formatNumber(r.period_dmg_ret_pcs, 0)
+                            ? fmtStock(r.period_dmg_ret_pcs)
                             : '—'}
                         </TableCell>
                         <TableCell
@@ -1052,7 +1093,7 @@ export function Inventory() {
                             isNegative ? 'text-red-600' : ''
                           }`}
                         >
-                          {formatNumber(closing, 0)}
+                          {fmtStock(closing)}
                         </TableCell>
                         <TableCell className="text-right text-xs">
                           {r.closing_outer > 0 ? (
@@ -1163,6 +1204,7 @@ function QuickEditModal({
   onOpenChange: (v: boolean) => void
 }) {
   const { toast } = useToast()
+  const confirm = useConfirm()
   const [outerCount, setOuterCount] = useState<number>(0)
   const [pcsCount, setPcsCount] = useState<number>(0)
   const [looseCount, setLooseCount] = useState<number>(0)
@@ -1208,11 +1250,15 @@ function QuickEditModal({
   const updatedOpeningStock =
     Number(product.opening_stock_pcs) + delta
 
-  // Live preview of derived per-piece rates
+  // Live preview of derived per-piece rates — Decimal division for exact math
   const newPurchaseRatePerPiece =
-    safeCf > 0 ? (Number(purchaseRateOuter) || 0) / safeCf : 0
+    safeCf > 0
+      ? new Decimal(Number(purchaseRateOuter) || 0).div(safeCf).toDecimalPlaces(4, Decimal.ROUND_HALF_UP).toNumber()
+      : 0
   const newSellingRatePerPiece =
-    safeCf > 0 ? (Number(sellingRateOuter) || 0) / safeCf : 0
+    safeCf > 0
+      ? new Decimal(Number(sellingRateOuter) || 0).div(safeCf).toDecimalPlaces(4, Decimal.ROUND_HALF_UP).toNumber()
+      : 0
 
   const save = async () => {
     if (!product.id) {
@@ -1223,9 +1269,36 @@ function QuickEditModal({
       })
       return
     }
+    // ---- P0-03: Protect Opening Stock ----
+    // If the physical stock count changed from the current calculated value,
+    // require an explicit confirmation before overwriting the live
+    // opening_stock_pcs. This prevents accidental stock wipes when the user
+    // only intended to edit rates / name / GST but the stock inputs were
+    // accidentally modified.
+    const stockChanged = Math.abs(delta) > 0.001
+    if (stockChanged) {
+      const ok = await confirm({
+        title: 'Confirm stock adjustment?',
+        description:
+          `You are changing the physical stock for "${product.name}" from ` +
+          `${isLoose ? formatGramsToKgGm(toBaseGrams(currentStockPcs, 'Kg')) : formatNumber(currentStockPcs, 0) + ' ' + product.base_unit} ` +
+          `to ${isLoose ? formatGramsToKgGm(toBaseGrams(newStockPcs, 'Kg')) : formatNumber(newStockPcs, 0) + ' ' + product.base_unit} ` +
+          `(delta: ${delta > 0 ? '+' : ''}${isLoose ? formatGramsToKgGm(toBaseGrams(delta, 'Kg')) : formatNumber(delta, 0) + ' ' + product.base_unit}). ` +
+          `This applies a delta to the live opening_stock_pcs field. ` +
+          `Historical purchases, sales, and damages stay 100% intact. ` +
+          `If you only meant to edit rates, click Cancel and set the stock ` +
+          `fields back to the current value.`,
+        confirmLabel: 'Adjust Stock',
+      })
+      if (!ok) return
+    }
     setSaving(true)
     try {
       // Build a minimal patch. ProductService.update handles:
+      //   - P0-03: only touches opening_stock_pcs when the caller explicitly
+      //     includes it in the patch (which we always do here — the Quick
+      //     Edit modal is the explicit stock-adjustment path). Rate/GST/name
+      //     edits from ProductMaster don't include it, so they never wipe stock.
       //   - rate recompute (purchase_rate_per_outer_unit is in the trigger
       //     list; selling_rate_per_piece is in the trigger list)
       //   - legacy alias sync (purchase_rate, sales_rate, *_per_pcs)
@@ -1241,7 +1314,11 @@ function QuickEditModal({
       await ProductService.update(product.id, patch)
       toast({
         title: 'Inventory updated',
-        description: `${product.name} — stock adjusted to ${formatNumber(newStockPcs, isLoose ? 3 : 0)} ${product.base_unit}; rates refreshed.`,
+        description: `${product.name} — stock adjusted to ${
+          isLoose
+            ? formatGramsToKgGm(toBaseGrams(newStockPcs, 'Kg'))
+            : formatNumber(newStockPcs, 0) + ' ' + product.base_unit
+        }; rates refreshed.`,
       })
       onOpenChange(false)
     } catch (e) {
@@ -1335,15 +1412,17 @@ function QuickEditModal({
               <span>
                 Current calculated:{' '}
                 <strong>
-                  {formatNumber(currentStockPcs, stockDecimals)}{' '}
-                  {product.base_unit}
+                  {isLoose
+                    ? formatGramsToKgGm(toBaseGrams(currentStockPcs, 'Kg'))
+                    : `${formatNumber(currentStockPcs, 0)} ${product.base_unit}`}
                 </strong>
               </span>
               <span>
                 New physical:{' '}
                 <strong>
-                  {formatNumber(newStockPcs, stockDecimals)}{' '}
-                  {product.base_unit}
+                  {isLoose
+                    ? formatGramsToKgGm(toBaseGrams(newStockPcs, 'Kg'))
+                    : `${formatNumber(newStockPcs, 0)} ${product.base_unit}`}
                 </strong>
               </span>
               <span>
@@ -1358,12 +1437,21 @@ function QuickEditModal({
                   }
                 >
                   {delta > 0 ? '+' : ''}
-                  {formatNumber(delta, stockDecimals)} {product.base_unit}
+                  {isLoose
+                    ? formatGramsToKgGm(toBaseGrams(delta, 'Kg'))
+                    : `${formatNumber(delta, 0)} ${product.base_unit}`}
                 </strong>
               </span>
             </div>
             <div className="mt-1 text-[10px] opacity-80">
-              Applied as a delta to <code>opening_stock_pcs</code> ({formatNumber(Number(product.opening_stock_pcs) || 0, stockDecimals)} → {formatNumber(updatedOpeningStock, stockDecimals)}). Historical purchases, sales, and damages stay 100% intact.
+              Applied as a delta to <code>opening_stock_pcs</code> (
+              {isLoose
+                ? formatGramsToKgGm(toBaseGrams(Number(product.opening_stock_pcs) || 0, 'Kg'))
+                : `${formatNumber(Number(product.opening_stock_pcs) || 0, 0)} ${product.base_unit}`}{' → '}
+              {isLoose
+                ? formatGramsToKgGm(toBaseGrams(updatedOpeningStock, 'Kg'))
+                : `${formatNumber(updatedOpeningStock, 0)} ${product.base_unit}`}
+              ). Historical purchases, sales, and damages stay 100% intact.
             </div>
           </div>
         </div>

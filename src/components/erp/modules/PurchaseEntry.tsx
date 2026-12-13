@@ -38,7 +38,12 @@ import {
   todayISO,
   normalizeDateKey,
   sortByDateDesc,
+  toBaseGrams,
+  calcGramAmount,
+  calcDecimalLine,
+  round2,
 } from '@/lib/utils/format'
+import Decimal from 'decimal.js'
 import type { Product } from '@/lib/db/dexie'
 import { PageHeader, EmptyState, TableSkeleton, SmartEmptyState } from '@/components/erp/EmptyState'
 import { Combobox } from '@/components/erp/Combobox'
@@ -145,26 +150,43 @@ export function PurchaseEntry() {
   // ---- Cart (detail section) ----
   const [cart, setCart] = useState<PurchaseCartLine[]>([])
 
-  // ---- Computed cart items (live tax/GST math) ----
+  // ---- Computed cart items (live tax/GST math via Decimal) ----
   // Each line computes: totalPcs, taxable, CGST, SGST, total based on the
-  // editable purchaseRate + qty + gstPercent. This feeds both the cart table
-  // display AND the createBatch() payload.
+  // editable purchaseRate + qty + gstPercent. Uses Decimal (ROUND_HALF_UP)
+  // for all currency math so ₹700 / 240 = ₹2.92 (not ₹2.9166666666666665).
+  // For loose products, the rate is per Kg and qty is in Kg — the Decimal
+  // multiply keeps fractional Kg amounts exact (0.5 × 200 = 100.00).
+  // This feeds both the cart table display AND the createBatch() payload.
   const computedItems: PurchaseDraftItem[] = useMemo(() => {
     return cart.map((line) => {
       const p = line.product
       const cf = Number(p.conversion_factor) || 1
       const bagQty = p.is_loose ? 0 : line.bagQty
       const pcsQty = line.pcsQty
+      // ---- Integer Gram & Dynamic conversion_factor Qty Math ----
+      // Packaged: totalPcs = bagQty × conversion_factor + pcsQty (integer Pcs)
+      // Loose: totalPcs = pcsQty (in Kg — the base_unit for loose products)
       const totalPcs = p.is_loose ? pcsQty : bagQty * cf + pcsQty
+      // ---- Exact Purchase Rate & GST via Decimal ----
       // purchaseRate is per outer unit (Bag) for packaged, per Kg for loose.
-      // taxable = totalPcs * purchaseRatePerPiece
-      //         = totalPcs * (purchaseRate / cf)
-      // For loose, cf=1 so taxable = pcsQty * purchaseRate (per Kg × Kg).
-      const purchaseRatePerPiece = cf > 0 ? line.purchaseRate / cf : line.purchaseRate
-      const taxableAmount = totalPcs * purchaseRatePerPiece
-      const cgst = (taxableAmount * (line.gstPercent / 2)) / 100
-      const sgst = (taxableAmount * (line.gstPercent / 2)) / 100
-      const totalAmount = taxableAmount + cgst + sgst
+      // taxable = totalPcs × (purchaseRate / cf)
+      // For loose, cf=1 so taxable = pcsQty × purchaseRate (per Kg × Kg).
+      // Decimal division + multiply keeps the rate exact: ₹432 / 48 = ₹9.00.
+      const purchaseRatePerPiece = cf > 0
+        ? new Decimal(line.purchaseRate).div(cf).toNumber()
+        : line.purchaseRate
+      const taxableAmount = round2(
+        new Decimal(totalPcs).times(purchaseRatePerPiece)
+      )
+      const cgst = round2(
+        new Decimal(taxableAmount).times(line.gstPercent / 2).div(100)
+      )
+      const sgst = round2(
+        new Decimal(taxableAmount).times(line.gstPercent / 2).div(100)
+      )
+      const totalAmount = round2(
+        new Decimal(taxableAmount).plus(cgst).plus(sgst)
+      )
       return {
         product_id: p.id!,
         product_sku: p.sku,
@@ -185,15 +207,30 @@ export function PurchaseEntry() {
     })
   }, [cart])
 
-  // ---- Grand totals (sum across all cart lines) ----
+  // ---- Grand totals (sum across all cart lines via Decimal) ----
+  // Decimal accumulation prevents float drift when summing many 2dp
+  // currency values (0.1 + 0.2 = 0.30000000000000004 in native JS).
   const totals = useMemo(() => {
-    const taxable = computedItems.reduce((s, i) => s + i.taxable_amount, 0)
-    const cgst = computedItems.reduce((s, i) => s + i.cgst, 0)
-    const sgst = computedItems.reduce((s, i) => s + i.sgst, 0)
-    const total = computedItems.reduce((s, i) => s + i.total_amount, 0)
-    const items = computedItems.length
-    const totalPcs = computedItems.reduce((s, i) => s + i.total_pcs, 0)
-    return { taxable, cgst, sgst, total, items, totalPcs }
+    let taxableAcc = new Decimal(0)
+    let cgstAcc = new Decimal(0)
+    let sgstAcc = new Decimal(0)
+    let totalAcc = new Decimal(0)
+    let totalPcsAcc = 0
+    for (const i of computedItems) {
+      taxableAcc = taxableAcc.plus(i.taxable_amount)
+      cgstAcc = cgstAcc.plus(i.cgst)
+      sgstAcc = sgstAcc.plus(i.sgst)
+      totalAcc = totalAcc.plus(i.total_amount)
+      totalPcsAcc += i.total_pcs
+    }
+    return {
+      taxable: round2(taxableAcc),
+      cgst: round2(cgstAcc),
+      sgst: round2(sgstAcc),
+      total: round2(totalAcc),
+      items: computedItems.length,
+      totalPcs: totalPcsAcc,
+    }
   }, [computedItems])
 
   // ---- Add product to cart ----
@@ -701,7 +738,8 @@ export function PurchaseEntry() {
   // Live recalculation shared by the edit dialog preview + saveEdit().
   // Recomputes totalPcs / per-piece rate / taxable / CGST / SGST / total from
   // the CURRENTLY EDITED qty, rate and GST percent — never trusts stale
-  // amounts from the original row.
+  // amounts from the original row. Uses Decimal (ROUND_HALF_UP, 2dp) for
+  // all currency math so rate division and GST split are exact.
   const computeEditTotals = () => {
     const prod = (products ?? []).find(
       (p) => String(p.id) === String(editPurchase?.product_id)
@@ -709,12 +747,18 @@ export function PurchaseEntry() {
     const isLoose = prod?.is_loose === true
     const cf = prod ? Number(prod.conversion_factor) || 1 : 1
     const safeCf = !isLoose && cf > 0 ? cf : 1
+    // ---- Integer Gram & Dynamic conversion_factor Qty Math ----
+    // Packaged: totalPcs = bagQty × cf + pcsQty (integer Pcs)
+    // Loose: totalPcs = pcsQty (in Kg — the base_unit for loose products)
     const totalPcs = isLoose ? editPcsQty : editBagQty * safeCf + editPcsQty
-    const perPiece = safeCf > 0 ? editRate / safeCf : editRate
-    const taxable = totalPcs * perPiece
-    const cgst = (taxable * (editGst / 2)) / 100
-    const sgst = (taxable * (editGst / 2)) / 100
-    const total = taxable + cgst + sgst
+    // ---- Decimal rate division + taxable + GST ----
+    const perPiece = safeCf > 0
+      ? new Decimal(editRate).div(safeCf).toNumber()
+      : editRate
+    const taxable = round2(new Decimal(totalPcs).times(perPiece))
+    const cgst = round2(new Decimal(taxable).times(editGst / 2).div(100))
+    const sgst = round2(new Decimal(taxable).times(editGst / 2).div(100))
+    const total = round2(new Decimal(taxable).plus(cgst).plus(sgst))
     return { prod, isLoose, cf: safeCf, totalPcs, taxable, cgst, sgst, total }
   }
 

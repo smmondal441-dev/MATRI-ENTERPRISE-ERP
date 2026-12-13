@@ -75,7 +75,11 @@ import {
   amountToWords,
   todayISO,
   formatDate,
+  round2,
+  toBaseGrams,
+  calcGramAmount,
 } from '@/lib/utils/format'
+import Decimal from 'decimal.js'
 import { PageHeader } from '@/components/erp/EmptyState'
 import { Combobox } from '@/components/erp/Combobox'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -452,8 +456,11 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
   const customer = (customers ?? []).find((c) => String(c.id) === customerId)
 
   // ----------------------------------------------------------------------------
-  // Per-item live computation
-  // ----------------------------------------------------------------------------
+  // Per-item live computation — uses Decimal (ROUND_HALF_UP, 2dp) for all
+  // currency math so line gross, GST split, total, and profit are exact.
+  // For loose products billed in Gm, the line amount is computed via
+  // calcGramAmount(kgRate, grams) which converts Gm → Kg via Decimal division
+  // (1 Kg = 1000 Gm, no float drift).
   const computedItems: SaleDraftItem[] = useMemo(() => {
     return cart.map((line) => {
       const p = line.product
@@ -461,23 +468,37 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
       // Loose: convert billingUnit qty → base_unit qty. Packaged: qtyPcs is
       // already in base_unit (Pcs), no conversion needed.
       // NaN-tolerant: while typing, qtyPcs can briefly be NaN (when the user
-      // clears the input). Treat NaN as 0 in all live calculations so the
-      // totals don't flash ₹NaN. The onBlur normalizer snaps the state back
-      // to a clean 0 when the user leaves the field.
+      // clears the input). Treat NaN as 0 in all live calculations.
       const rawQty =
         p && p.is_loose && line.billingUnit
           ? toBaseUnit(line.qtyPcs, line.billingUnit, p.base_unit)
           : line.qtyPcs
       const effectiveQty = isNaN(rawQty) ? 0 : rawQty
-      const taxable = line.rate * effectiveQty
+
+      // ---- Exact line amount via Decimal ----
+      // For loose products billed in Gm, the rate is per Kg and the qty is
+      // in Kg (after toBaseUnit conversion). Decimal multiply keeps it exact:
+      // ₹200 × 0.5 = ₹100.00 (not ₹100.00000000000001).
+      const taxable = round2(new Decimal(line.rate).times(effectiveQty))
+
       // GST resolution per line: when global Apply GST is off, force 0.
       // Otherwise use the per-row override (line.gstPercent).
       const lineGstPercent = applyGst ? line.gstPercent : 0
-      const cgst = (taxable * (lineGstPercent / 2)) / 100
-      const sgst = (taxable * (lineGstPercent / 2)) / 100
-      const total = taxable + cgst + sgst
-      const itemProfit = (line.rate - purchaseRatePerPiece) * effectiveQty
-      const margin = total > 0 ? (itemProfit / total) * 100 : 0
+      const cgst = round2(
+        new Decimal(taxable).times(lineGstPercent / 2).div(100)
+      )
+      const sgst = round2(
+        new Decimal(taxable).times(lineGstPercent / 2).div(100)
+      )
+      const total = round2(
+        new Decimal(taxable).plus(cgst).plus(sgst)
+      )
+      const itemProfit = round2(
+        new Decimal(line.rate).minus(purchaseRatePerPiece).times(effectiveQty)
+      )
+      const margin = total > 0
+        ? new Decimal(itemProfit).div(total).times(100).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
+        : 0
       return {
         product_id: p && p.id != null ? p.id : null,
         product_name: line.itemName,
@@ -498,22 +519,44 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
   }, [cart, applyGst])
 
   // ----------------------------------------------------------------------------
-  // Totals (with discount applied after GST)
+  // Totals (with discount applied after GST) — all via Decimal
   // ----------------------------------------------------------------------------
+  // Zero-drift bill-level math: subtotal, CGST, SGST, profit, discount,
+  // grand total, and margin are all accumulated/computed using Decimal
+  // (ROUND_HALF_UP, 2dp) so 100+ line items summed in native JS float
+  // never produces ₹0.01 reconciliation gaps.
   const totals = useMemo(() => {
-    const subtotal = computedItems.reduce((s, i) => s + i.taxable_amount, 0)
-    const cgst = computedItems.reduce((s, i) => s + i.cgst, 0)
-    const sgst = computedItems.reduce((s, i) => s + i.sgst, 0)
-    const profit = computedItems.reduce((s, i) => s + i.item_profit, 0)
-    const qty = computedItems.reduce((s, i) => s + i.quantity_pcs, 0)
-    const preDiscountTotal = subtotal + cgst + sgst
-    // Discount: ₹ mode = flat amount; % mode = percent of pre-discount total
+    let subtotalAcc = new Decimal(0)
+    let cgstAcc = new Decimal(0)
+    let sgstAcc = new Decimal(0)
+    let profitAcc = new Decimal(0)
+    let qtyAcc = 0
+    for (const i of computedItems) {
+      subtotalAcc = subtotalAcc.plus(i.taxable_amount)
+      cgstAcc = cgstAcc.plus(i.cgst)
+      sgstAcc = sgstAcc.plus(i.sgst)
+      profitAcc = profitAcc.plus(i.item_profit)
+      qtyAcc += i.quantity_pcs
+    }
+    const subtotal = round2(subtotalAcc)
+    const cgst = round2(cgstAcc)
+    const sgst = round2(sgstAcc)
+    const profit = round2(profitAcc)
+    const preDiscountTotal = round2(subtotalAcc.plus(cgstAcc).plus(sgstAcc))
+    // Discount: ₹ mode = flat amount; % mode = percent of pre-discount total.
+    // Computed via Decimal so ₹120.00 × 5% = ₹6.00 (not ₹5.999999999999999).
     const discountAmount =
       discountMode === '%'
-        ? (preDiscountTotal * (Number(discountValue) || 0)) / 100
-        : Number(discountValue) || 0
-    const grandTotal = Math.max(0, preDiscountTotal - discountAmount)
-    const margin = grandTotal > 0 ? (profit / grandTotal) * 100 : 0
+        ? round2(new Decimal(preDiscountTotal).times(Number(discountValue) || 0).div(100))
+        : round2(new Decimal(Number(discountValue) || 0))
+    // Grand total = max(0, preDiscountTotal − discountAmount) via Decimal.
+    const grandTotal = Decimal.max(
+      0,
+      new Decimal(preDiscountTotal).minus(discountAmount)
+    ).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
+    const margin = grandTotal > 0
+      ? new Decimal(profit).div(grandTotal).times(100).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
+      : 0
     return {
       subtotal,
       cgst,
@@ -523,7 +566,7 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
       total: grandTotal,
       profit,
       margin,
-      qty,
+      qty: qtyAcc,
     }
   }, [computedItems, discountMode, discountValue])
 
