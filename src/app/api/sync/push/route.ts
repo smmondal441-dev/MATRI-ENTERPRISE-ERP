@@ -357,9 +357,22 @@ async function dynamicUpsert(
     } else if (isDateField(camelKey)) {
       data[camelKey] = toDate(rawVal)
     } else if (isBusinessDateField(snakeKey)) {
-      // Business dates are String columns (YYYY-MM-DD) and are nullable
-      data[camelKey] = (rawVal === null || rawVal === undefined || rawVal === '')
-        ? null : isoDateOnly(rawVal)
+      // Business dates are String columns (YYYY-MM-DD).
+      // `date` is NON-NULL on Sale, Purchase, Damage, PurchaseReturn,
+      // SalesReturn — passing null/"" causes PrismaClientValidationError.
+      // Use a safe fallback: derive from created_at or Date.now().
+      // `mfg_date` / `expiry_date` are nullable (String? on Purchase) —
+      // null is valid for them.
+      if (snakeKey === 'date') {
+        data[camelKey] =
+          rawVal && String(rawVal).trim()
+            ? isoDateOnly(rawVal)
+            : new Date(rec.created_at || Date.now()).toISOString().slice(0, 10)
+      } else {
+        // mfg_date / expiry_date — nullable, null is fine
+        data[camelKey] = (rawVal === null || rawVal === undefined || rawVal === '')
+          ? null : isoDateOnly(rawVal)
+      }
     } else if (isFloatField(camelKey, snakeKey)) {
       data[camelKey] = rawVal === null ? null : toNum(rawVal)
     } else {
