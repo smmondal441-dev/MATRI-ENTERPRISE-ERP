@@ -208,6 +208,10 @@ const EXPECTED_SCHEMA = {
     { name: 'notes', sqlType: 'TEXT', nullable: true },
     // ★ NEW COLUMN — Bill-by-bill allocation (Tally-style "Against Reference")
     { name: 'bill_allocations', sqlType: 'TEXT', nullable: true },
+    // ★ NEW COLUMN — Soft-delete tombstone. Defaults to 0 (false) so all
+    // existing rows read as not-deleted; pushes flip it to 1 for deleted rows
+    // and the pull mapper converts it back to is_deleted on the client.
+    { name: 'is_deleted', sqlType: 'INTEGER', nullable: false, default: '0' },
     { name: 'created_at', sqlType: 'TEXT', nullable: false },
     { name: 'synced_at', sqlType: 'TEXT', nullable: true },
   ],
@@ -251,6 +255,8 @@ const EXPECTED_SCHEMA = {
     // ★ Task 2 NEW COLUMN — Bill-wise damage allocation (sale_id + against_invoice_no)
     { name: 'sale_id', sqlType: 'INTEGER', nullable: true },
     { name: 'against_invoice_no', sqlType: 'TEXT', nullable: true },
+    // ★ NEW COLUMN — Soft-delete tombstone (see collections.is_deleted).
+    { name: 'is_deleted', sqlType: 'INTEGER', nullable: false, default: '0' },
     { name: 'created_at', sqlType: 'TEXT', nullable: false },
     { name: 'synced_at', sqlType: 'TEXT', nullable: true },
   ],
@@ -277,6 +283,8 @@ const EXPECTED_SCHEMA = {
     { name: 'sgst', sqlType: 'REAL', nullable: false },
     { name: 'total_amount', sqlType: 'REAL', nullable: false },
     { name: 'reason', sqlType: 'TEXT', nullable: true },
+    // ★ NEW COLUMN — Soft-delete tombstone (see collections.is_deleted).
+    { name: 'is_deleted', sqlType: 'INTEGER', nullable: false, default: '0' },
     { name: 'created_at', sqlType: 'TEXT', nullable: false },
     { name: 'synced_at', sqlType: 'TEXT', nullable: true },
   ],
@@ -304,6 +312,8 @@ const EXPECTED_SCHEMA = {
     { name: 'restock', sqlType: 'INTEGER', nullable: false, default: '0' },
     { name: 'return_type', sqlType: 'TEXT', nullable: true },
     { name: 'reason', sqlType: 'TEXT', nullable: true },
+    // ★ NEW COLUMN — Soft-delete tombstone (see collections.is_deleted).
+    { name: 'is_deleted', sqlType: 'INTEGER', nullable: false, default: '0' },
     { name: 'created_at', sqlType: 'TEXT', nullable: false },
     { name: 'synced_at', sqlType: 'TEXT', nullable: true },
   ],

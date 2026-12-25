@@ -200,6 +200,10 @@ model Collection {
   // so a single Collection receipt can be split across multiple invoices.
   // Null / empty for legacy lump-sum collections — fully backward compatible.
   billAllocations String?  @map("bill_allocations")
+  // Soft Delete (tombstone) — when true, the collection is hidden from the
+  // Collections / Dues / Bill-Dues UI and the tombstone propagates to Turso
+  // on the next sync push (delete resurrection fix). Defaults to false.
+  isDeleted       Boolean  @default(false) @map("is_deleted")
   createdAt       DateTime @map("created_at")
   syncedAt        DateTime? @map("synced_at")
   @@map("collections")
@@ -264,7 +268,12 @@ model Damage {
   // from that bill's "Net Payable" in the Collection screen (Tally-style
   // adjustment). Both nullable so existing damage records are unaffected.
   saleId          BigInt?  @map("sale_id")
-  againstInvoiceNo String? @map("against_invoice_no")
+  againstInvoiceNo String?  @map("against_invoice_no")
+  // Soft Delete (tombstone) — when true, the damage row is hidden from the
+  // Damages / Inventory / Bill-Dues UI and the tombstone propagates to Turso
+  // on the next sync push (delete resurrection fix). Godown stock is only
+  // restored ONCE (remove() early-returns if already deleted). Defaults to false.
+  isDeleted       Boolean  @default(false) @map("is_deleted")
   createdAt       DateTime @map("created_at")
   syncedAt        DateTime? @map("synced_at")
   @@map("damages")
@@ -297,6 +306,11 @@ model PurchaseReturn {
   sgst                     Float
   totalAmount              Float    @map("total_amount")
   reason                   String?
+  // Soft Delete (tombstone) — when true, the purchase return row is hidden
+  // from the Returns / Inventory UI and the tombstone propagates to Turso on
+  // the next sync push. Stock restore runs only ONCE (remove() early-returns
+  // if already deleted). Defaults to false.
+  isDeleted               Boolean  @default(false) @map("is_deleted")
   createdAt                DateTime @map("created_at")
   syncedAt                 DateTime? @map("synced_at")
   @@map("purchase_returns")
@@ -330,6 +344,11 @@ model SalesReturn {
   restock             Boolean
   returnType          String?  @map("return_type")
   reason              String?
+  // Soft Delete (tombstone) — when true, the sales return row is hidden from
+  // the Returns / Dues / Bill-Dues UI and the tombstone propagates to Turso on
+  // the next sync push. Stock reversal runs only ONCE (remove() early-returns
+  // if already deleted). Defaults to false.
+  isDeleted           Boolean  @default(false) @map("is_deleted")
   createdAt           DateTime @map("created_at")
   syncedAt            DateTime? @map("synced_at")
   @@map("sales_returns")

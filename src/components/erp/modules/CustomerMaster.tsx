@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo, useEffect } from 'react'
+import { useState, useMemo, useEffect, useRef } from 'react'
 import { useCustomers, useSales, useCollections, useSalesReturns, useDues } from '@/lib/hooks/use-erp'
 import { CustomerService, SaleService } from '@/lib/services/repository'
 import { formatINR, formatDate } from '@/lib/utils/format'
@@ -95,6 +95,10 @@ export function CustomerMaster() {
   const [search, setSearch] = useState('')
   const [routeFilter, setRouteFilter] = useState<string>('all')
   const [idTaken, setIdTaken] = useState<boolean>(false)
+  // Synchronous double-submit lock (useRef) — see save(). `saving` mirrors it
+  // to the button's disabled prop.
+  const savingRef = useRef(false)
+  const [saving, setSaving] = useState(false)
   // ---- Bulk selection ----
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
   const [bulkRoute, setBulkRoute] = useState('')
@@ -173,6 +177,9 @@ export function CustomerMaster() {
   }
 
   const save = async () => {
+    // Synchronous double-submit lock — a double-click on Add/Update cannot
+    // start a parallel create/update. Released in `finally`.
+    if (savingRef.current) return
     if (!form.name) {
       toast({ title: 'Missing fields', description: 'Party Name is required.', variant: 'destructive' })
       return
@@ -185,6 +192,8 @@ export function CustomerMaster() {
       toast({ title: 'Duplicate Customer Code', description: `"${form.customer_id}" is already used.`, variant: 'destructive' })
       return
     }
+    savingRef.current = true
+    setSaving(true)
     try {
       const payload = {
         ...form,
@@ -200,7 +209,17 @@ export function CustomerMaster() {
       }
       setOpen(false)
     } catch (e) {
-      toast({ title: 'Save failed', description: String(e), variant: 'destructive' })
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_CUSTOMER_CODE:')) {
+        // Service-level backstop fired (e.g. a stale live-check or a
+        // programmatic caller) — show a clear destructive toast.
+        toast({ title: 'Duplicate Customer Code', description: msg.replace('DUPLICATE_CUSTOMER_CODE:', '').trim(), variant: 'destructive' })
+      } else {
+        toast({ title: 'Save failed', description: msg, variant: 'destructive' })
+      }
+    } finally {
+      savingRef.current = false
+      setSaving(false)
     }
   }
 
@@ -615,8 +634,8 @@ export function CustomerMaster() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button>
-            <Button onClick={save} disabled={idTaken}>
-              {editingId ? 'Update' : 'Add Customer'}
+            <Button onClick={save} disabled={idTaken || saving}>
+              {saving ? 'Saving…' : (editingId ? 'Update' : 'Add Customer')}
             </Button>
           </DialogFooter>
         </DialogContent>

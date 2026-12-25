@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useRef } from 'react'
 import {
   useProducts,
   useDamages,
@@ -170,7 +170,14 @@ function DamagesEntryTab() {
     setSaleId('')
   }
 
+  // Synchronous double-submit lock — a double-click on Record Damage cannot
+  // start a parallel create (React state is async and can't block the 2nd
+  // call). Released in `finally`.
+  const savingRef = useRef(false)
+  const [saving, setSaving] = useState(false)
+
   const save = async () => {
+    if (savingRef.current) return
     if (!selectedProduct) {
       toast({
         title: 'Product required',
@@ -207,6 +214,8 @@ function DamagesEntryTab() {
       })
       return
     }
+    savingRef.current = true
+    setSaving(true)
     try {
       await DamageService.create({
         date,
@@ -244,7 +253,19 @@ function DamagesEntryTab() {
       })
       resetForm()
     } catch (e) {
-      toast({ title: 'Save failed', description: String(e), variant: 'destructive' })
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_DAMAGE:')) {
+        toast({
+          title: 'Duplicate damage blocked',
+          description: msg.replace('DUPLICATE_DAMAGE:', '').trim(),
+          variant: 'destructive',
+        })
+      } else {
+        toast({ title: 'Save failed', description: msg, variant: 'destructive' })
+      }
+    } finally {
+      savingRef.current = false
+      setSaving(false)
     }
   }
 
@@ -565,8 +586,8 @@ function DamagesEntryTab() {
             )}
 
             <div className="flex gap-2">
-              <Button onClick={save} className="flex-1">
-                <Plus className="mr-1 h-4 w-4" /> Record Damage
+              <Button onClick={save} className="flex-1" disabled={saving}>
+                {saving ? 'Saving…' : <><Plus className="mr-1 h-4 w-4" /> Record Damage</>}
               </Button>
               <Button variant="outline" onClick={resetForm}>
                 <RotateCcw className="h-4 w-4" />

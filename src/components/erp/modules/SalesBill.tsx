@@ -50,7 +50,7 @@
 //   • Optional "Also save to Product Master" checkbox on the custom item form
 // ============================================================================
 
-import { useState, useMemo, useEffect } from 'react'
+import { useState, useMemo, useEffect, useRef } from 'react'
 import { useProducts, useCustomers, useSettings } from '@/lib/hooks/use-erp'
 import {
   SaleService,
@@ -223,14 +223,21 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
   // Enter advances focus through the billing fields; Ctrl+Enter (or Cmd+Enter)
   // saves + prints from anywhere. The hook is scoped to the form via the
   // data-enter-scope attribute on the wrapper div below.
+  //
+  // STALE-CLOSURE FIX: the window keydown listener below used to capture the
+  // FIRST-render saveAndPrint (deps []), so a Ctrl+Enter hours later saved a
+  // bill built from STALE state (empty cart, old invoice_no) — one of the
+  // root causes of ghost/duplicate bills. saveAndPrintRef now always points
+  // at the latest render's function, so the listener never goes stale.
+  const saveAndPrintRef = useRef<((opts?: { allowDuplicate?: boolean }) => Promise<void>) | null>(null)
   const { onKeyDown: onEnterKeyDown } = useEnterNavigation({
-    onSubmit: () => { void saveAndPrint() },
+    onSubmit: () => { void saveAndPrintRef.current?.() },
   })
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault()
-        void saveAndPrint()
+        void saveAndPrintRef.current?.()
       }
     }
     window.addEventListener('keydown', onKey)
@@ -922,7 +929,16 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
   // ----------------------------------------------------------------------------
   // Save (create OR update) and print
   // ----------------------------------------------------------------------------
-  const saveAndPrint = async () => {
+  // ---- In-flight double-submit lock ----
+  // Synchronous useRef guard: a double-click on Save & Print, or a same-tick
+  // double-fire (Enter-navigation onSubmit + window Ctrl+Enter listener both
+  // firing on one keypress), returns immediately. React state (setSaving) is
+  // async and cannot block the second call before the first re-render.
+  // Released in `finally`.
+  const savingLockRef = useRef(false)
+
+  const saveAndPrint = async (opts?: { allowDuplicate?: boolean }) => {
+    if (savingLockRef.current) return
     // Validate customer / walk-in
     let resolvedCustomerId: number | undefined
     let resolvedCustomerName: string
@@ -968,6 +984,7 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
       return
     }
     setSaving(true)
+    savingLockRef.current = true
     try {
       const draft: SaleDraft = {
         invoice_no: invoiceNo,
@@ -983,6 +1000,8 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
         total_margin_percent: totals.margin,
         discount_amount: totals.discountAmount,
         paid_amount: amountReceived,
+        // Duplicate override — only set on the operator-confirmed retry.
+        allowDuplicate: opts?.allowDuplicate === true,
         items: computedItems,
       }
       let savedSaleId: number
@@ -1013,11 +1032,41 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
         await resetForm()
       }
     } catch (e) {
-      toast({ title: 'Save failed', description: String(e), variant: 'destructive' })
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_SALE:') && opts?.allowDuplicate !== true) {
+        // Warning confirmation — the service detected an exact repeat
+        // (same customer + date + total + payment mode). Only save if the
+        // operator explicitly confirms this is a genuine repeat sale.
+        // Release the lock BEFORE the retry so the nested call isn't blocked
+        // by its own guard (the outer `finally` re-clears harmlessly).
+        savingLockRef.current = false
+        const proceed = window.confirm(
+          `${msg.replace('DUPLICATE_SALE:', '').trim()}\n\nSave this bill anyway?`
+        )
+        if (proceed) {
+          await saveAndPrint({ allowDuplicate: true })
+        }
+      } else if (
+        msg.startsWith('DUPLICATE_INVOICE:') ||
+        msg.startsWith('DUPLICATE_SALE:')
+      ) {
+        // Hard block (duplicate invoice_no) or a declined duplicate — show a
+        // clear destructive toast instead of silently failing.
+        toast({ title: 'Duplicate bill blocked', description: msg, variant: 'destructive' })
+      } else {
+        toast({ title: 'Save failed', description: msg, variant: 'destructive' })
+      }
     } finally {
+      savingLockRef.current = false
       setSaving(false)
     }
   }
+
+  // Keep the ref pointed at the LATEST render's saveAndPrint (stale-closure
+  // fix for the window Ctrl+Enter listener + Enter-navigation onSubmit).
+  useEffect(() => {
+    saveAndPrintRef.current = saveAndPrint
+  })
 
   // ----------------------------------------------------------------------------
   // Render
@@ -1722,7 +1771,7 @@ export function SalesBill({ editSaleId, onEditDone }: SalesBillProps = {}) {
 
           {/* ---- Horizontal action row: Save & Print + Reset ---- */}
           <div className="flex gap-2">
-            <Button onClick={saveAndPrint} disabled={saving} className="flex-1 h-9">
+            <Button onClick={() => void saveAndPrint()} disabled={saving} className="flex-1 h-9">
               {saving ? (
                 <>
                   <div className="mr-1.5 h-4 w-4 animate-spin rounded-full border-2 border-primary-foreground border-t-transparent" />

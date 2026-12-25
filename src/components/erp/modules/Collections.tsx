@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo, useEffect } from 'react'
+import { useState, useMemo, useEffect, useRef } from 'react'
 import {
   useCollections,
   useDues,
@@ -88,6 +88,15 @@ export function Collections() {
   >('Cash')
   const [editNotes, setEditNotes] = useState('')
   const [savingEdit, setSavingEdit] = useState(false)
+
+  // ---- In-flight save locks (double-submit prevention) ----
+  // Synchronous useRef guards: a second invocation (double-click on the Save
+  // button, or a same-tick double-fire of a keyboard shortcut) returns
+  // immediately because React state (setSaving) is async and can't block the
+  // second call before the first re-render. Released in `finally`.
+  const savingRef = useRef(false)
+  const [saving, setSaving] = useState(false)
+  const savingEditRef = useRef(false)
 
   // New collection form
   const [date, setDate] = useState(todayISO())
@@ -199,6 +208,9 @@ export function Collections() {
   }, [dues])
 
   const saveCollection = async () => {
+    // Synchronous double-submit lock — checked BEFORE any validation so a
+    // same-tick second call can never start a parallel create.
+    if (savingRef.current) return
     const cust = (customers ?? []).find((c) => String(c.id) === customerId)
     if (!cust) {
       toast({ title: 'Customer required', variant: 'destructive' })
@@ -234,30 +246,50 @@ export function Collections() {
             }
           })
       : []
-    await CollectionService.create({
-      date,
-      customer_id: cust.id!,
-      customer_name: cust.name,
-      amount,
-      payment_mode: paymentMode,
-      notes,
-      // Empty array → stored as null on the server (lump-sum). Non-empty
-      // → JSON-stringified by the push route and round-tripped on pull.
-      bill_allocations:
-        billAllocations.length > 0 ? billAllocations : undefined,
-    })
-    toast({
-      title: 'Collection recorded',
-      description:
-        billAllocations.length > 0
-          ? `${cust.name} · ${formatINR(amount)} (${paymentMode}) — ${billAllocations.length} bill(s) adjusted`
-          : `${cust.name} · ${formatINR(amount)} (${paymentMode})`,
-    })
-    setAmount(0)
-    setNotes('')
-    setCustomerId('')
-    setPaymentMode('Cash')
-    setAllocations({})
+    savingRef.current = true
+    setSaving(true)
+    try {
+      await CollectionService.create({
+        date,
+        customer_id: cust.id!,
+        customer_name: cust.name,
+        amount,
+        payment_mode: paymentMode,
+        notes,
+        // Empty array → stored as null on the server (lump-sum). Non-empty
+        // → JSON-stringified by the push route and round-tripped on pull.
+        bill_allocations:
+          billAllocations.length > 0 ? billAllocations : undefined,
+      })
+      toast({
+        title: 'Collection recorded',
+        description:
+          billAllocations.length > 0
+            ? `${cust.name} · ${formatINR(amount)} (${paymentMode}) — ${billAllocations.length} bill(s) adjusted`
+            : `${cust.name} · ${formatINR(amount)} (${paymentMode})`,
+      })
+      setAmount(0)
+      setNotes('')
+      setCustomerId('')
+      setPaymentMode('Cash')
+      setAllocations({})
+    } catch (e) {
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_COLLECTION:')) {
+        // Clear destructive toast naming the customer, date & amount so the
+        // operator sees exactly what was blocked and why.
+        toast({
+          title: 'Duplicate collection blocked',
+          description: msg.replace('DUPLICATE_COLLECTION:', '').trim(),
+          variant: 'destructive',
+        })
+      } else {
+        toast({ title: 'Save failed', description: msg, variant: 'destructive' })
+      }
+    } finally {
+      savingRef.current = false
+      setSaving(false)
+    }
   }
 
   const removeCollection = async (id: number) => {
@@ -288,6 +320,9 @@ export function Collections() {
       toast({ title: 'Invalid amount', variant: 'destructive' })
       return
     }
+    // Synchronous double-submit lock (mirrors saveCollection).
+    if (savingEditRef.current) return
+    savingEditRef.current = true
     setSavingEdit(true)
     try {
       await CollectionService.update(editCollection.id, {
@@ -306,12 +341,22 @@ export function Collections() {
       })
       setEditCollection(null)
     } catch (e) {
-      toast({
-        title: 'Update failed',
-        description: String(e),
-        variant: 'destructive',
-      })
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_COLLECTION:')) {
+        toast({
+          title: 'Duplicate collection blocked',
+          description: msg.replace('DUPLICATE_COLLECTION:', '').trim(),
+          variant: 'destructive',
+        })
+      } else {
+        toast({
+          title: 'Update failed',
+          description: msg,
+          variant: 'destructive',
+        })
+      }
     } finally {
+      savingEditRef.current = false
       setSavingEdit(false)
     }
   }
@@ -472,8 +517,8 @@ export function Collections() {
             <Field label="Notes">
               <Input value={notes} onChange={(e) => setNotes(e.target.value)} />
             </Field>
-            <Button className="w-full" onClick={saveCollection}>
-              Save Collection
+            <Button className="w-full" onClick={saveCollection} disabled={saving}>
+              {saving ? 'Saving…' : 'Save Collection'}
             </Button>
           </CardContent>
         </Card>

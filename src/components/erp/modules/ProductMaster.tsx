@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo, useEffect } from 'react'
+import { useState, useMemo, useEffect, useRef } from 'react'
 import { useProducts } from '@/lib/hooks/use-erp'
 import {
   ProductService,
@@ -125,6 +125,10 @@ export function ProductMaster({ onOpenRateList }: { onOpenRateList?: () => void 
   const [search, setSearch] = useState('')
   // ---- Duplicate-SKU warning (Add / Edit modal) ----
   const [skuTaken, setSkuTaken] = useState<boolean>(false)
+  // Synchronous double-submit lock (useRef) — see save(). `saving` mirrors it
+  // to the button's disabled prop.
+  const savingRef = useRef(false)
+  const [saving, setSaving] = useState(false)
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -193,6 +197,9 @@ export function ProductMaster({ onOpenRateList }: { onOpenRateList?: () => void 
   }
 
   const save = async () => {
+    // Synchronous double-submit lock — a double-click on Add/Update cannot
+    // start a parallel create/update. Released in `finally`.
+    if (savingRef.current) return
     if (!form.sku || !form.name || !form.company_name) {
       toast({
         title: 'Missing fields',
@@ -209,6 +216,8 @@ export function ProductMaster({ onOpenRateList }: { onOpenRateList?: () => void 
       })
       return
     }
+    savingRef.current = true
+    setSaving(true)
     try {
       // ---- Loose Product normalization (mirror of ProductService.create) ----
       // When is_loose is true, force cf=1 and outer_unit=base_unit so the
@@ -251,11 +260,17 @@ export function ProductMaster({ onOpenRateList }: { onOpenRateList?: () => void 
       }
       setOpen(false)
     } catch (e) {
-      toast({
-        title: 'Save failed',
-        description: String(e),
-        variant: 'destructive',
-      })
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_SKU:')) {
+        // Service-level backstop fired (stale live-check or a programmatic
+        // caller such as custom-item save-to-master) — clear destructive toast.
+        toast({ title: 'Duplicate SKU', description: msg.replace('DUPLICATE_SKU:', '').trim(), variant: 'destructive' })
+      } else {
+        toast({ title: 'Save failed', description: msg, variant: 'destructive' })
+      }
+    } finally {
+      savingRef.current = false
+      setSaving(false)
     }
   }
 
@@ -804,8 +819,8 @@ export function ProductMaster({ onOpenRateList }: { onOpenRateList?: () => void 
             <Button variant="outline" onClick={() => setOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={save} disabled={skuTaken}>
-              {editingId ? 'Update' : 'Add Product'}
+            <Button onClick={save} disabled={skuTaken || saving}>
+              {saving ? 'Saving…' : (editingId ? 'Update' : 'Add Product')}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -18,7 +18,7 @@
 // `onSaved()` callback (typically to refresh the live query / show toast).
 // ============================================================================
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useRef } from 'react'
 import {
   useProducts,
   useCustomers,
@@ -329,12 +329,17 @@ export function SaleEditDialog({
   }, [cart])
 
   const hasRateErrors = Object.keys(rateErrors).length > 0
+  // Synchronous double-submit lock (useRef) — see handleSave.
+  const savingLockRef = useRef(false)
   const removeLine = (uid: string) => {
     setCart((prev) => prev.filter((l) => l.uid !== uid))
   }
 
-  const handleSave = async () => {
+  const handleSave = async (opts?: { allowDuplicate?: boolean }) => {
     if (saleId == null) return
+    // Synchronous double-submit lock — a double-click on Save cannot start a
+    // parallel update. Released in `finally`.
+    if (savingLockRef.current) return
     if (!customer) {
       toast({
         title: 'Customer required',
@@ -360,6 +365,7 @@ export function SaleEditDialog({
       return
     }
     setSaving(true)
+    savingLockRef.current = true
     try {
       const draft: SaleDraft = {
         invoice_no: invoiceNo,
@@ -373,6 +379,8 @@ export function SaleEditDialog({
         total_amount: totals.total,
         total_profit: totals.profit,
         total_margin_percent: totals.margin,
+        // Duplicate override — only set on the operator-confirmed retry.
+        allowDuplicate: opts?.allowDuplicate === true,
         items: computedItems,
       }
       await SaleService.update(saleId, draft)
@@ -383,12 +391,27 @@ export function SaleEditDialog({
       onSaved?.()
       onOpenChange(false)
     } catch (e) {
-      toast({
-        title: 'Update failed',
-        description: String(e),
-        variant: 'destructive',
-      })
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_SALE:') && opts?.allowDuplicate !== true) {
+        // Warning confirmation — exact repeat (same customer + date + total +
+        // payment mode) detected by the service. Operator must confirm.
+        savingLockRef.current = false
+        const proceed = window.confirm(
+          `${msg.replace('DUPLICATE_SALE:', '').trim()}\n\nSave this bill anyway?`
+        )
+        if (proceed) {
+          await handleSave({ allowDuplicate: true })
+        }
+      } else if (
+        msg.startsWith('DUPLICATE_INVOICE:') ||
+        msg.startsWith('DUPLICATE_SALE:')
+      ) {
+        toast({ title: 'Duplicate bill blocked', description: msg, variant: 'destructive' })
+      } else {
+        toast({ title: 'Update failed', description: msg, variant: 'destructive' })
+      }
     } finally {
+      savingLockRef.current = false
       setSaving(false)
     }
   }
@@ -751,7 +774,7 @@ export function SaleEditDialog({
                 >
                   <X className="mr-1 h-4 w-4" /> Cancel
                 </Button>
-                <Button onClick={handleSave} disabled={saving || hasRateErrors}>
+                <Button onClick={() => void handleSave()} disabled={saving || hasRateErrors}>
                   {saving ? (
                     <>
                       <div className="mr-1 h-4 w-4 animate-spin rounded-full border-2 border-primary-foreground border-t-transparent" />

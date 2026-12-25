@@ -182,6 +182,11 @@ export interface Collection {
   amount: number
   payment_mode: 'Cash' | 'Cheque' | 'UPI' | 'Bank'
   notes?: string
+  // Soft Delete (tombstone) — when true, the row is hidden everywhere
+  // (Collections list, Dues, Bill Dues) and the tombstone is pushed to
+  // Turso so a re-pull can never resurrect it. Optional so legacy rows
+  // (pre-tombstone) read as undefined → treated as not deleted.
+  is_deleted?: boolean
   created_at: string
 
   // Bill-by-bill allocation (Tally-style "Against Reference").
@@ -272,6 +277,8 @@ export interface Damage {
   // records (which have no bill link) remain valid.
   sale_id?: number
   against_invoice_no?: string
+  // Soft Delete (tombstone) — see Collection.is_deleted.
+  is_deleted?: boolean
   created_at: string
 
   // v5 — Hybrid sync
@@ -305,6 +312,8 @@ export interface PurchaseReturn {
   sgst: number
   total_amount: number // credit value from supplier
   reason?: string
+  // Soft Delete (tombstone) — see Collection.is_deleted.
+  is_deleted?: boolean
   created_at: string
 
   // v5 — Hybrid sync
@@ -340,6 +349,8 @@ export interface SalesReturn {
   // Bill-wise return type: 'fresh' (good return, restocks) or 'damage' (damaged/expiry, does NOT restock)
   return_type?: 'fresh' | 'damage'
   reason?: string
+  // Soft Delete (tombstone) — see Collection.is_deleted.
+  is_deleted?: boolean
   created_at: string
 
   // v5 — Hybrid sync
@@ -470,6 +481,21 @@ export class FmcgDatabase extends Dexie {
     // index so the Dashboard can filter Shop vs Household customers.
     this.version(11).stores({
       customers: '++id, customer_id, name, route_area, phone, gstin, created_at, isSynced, is_deleted, customer_type',
+    })
+    // v12 — Soft Delete (is_deleted) tombstones on the 4 remaining transaction
+    // tables: collections, damages, purchase_returns, sales_returns. Adds the
+    // is_deleted index to each so soft-deleted rows can be queried/filtered
+    // efficiently. Optional field — legacy rows read as undefined → treated as
+    // not deleted. This is the delete-resurrection fix: hard local deletes were
+    // re-inserted by sync/pull from Turso; now every delete writes a tombstone
+    // that is pushed to the server, so pull never brings the row back.
+    this.version(12).stores({
+      collections: '++id, date, customer_id, customer_name, payment_mode, created_at, isSynced, is_deleted',
+      damages: '++id, date, product_id, product_sku, reason, damage_source, customer_id, sale_id, against_invoice_no, created_at, isSynced, is_deleted',
+      purchase_returns:
+        '++id, date, return_no, supplier_name, supplier_gstin, product_id, product_sku, created_at, isSynced, is_deleted',
+      sales_returns:
+        '++id, date, return_no, customer_id, customer_name, product_id, product_sku, restock, created_at, isSynced, is_deleted',
     })
   }
 }

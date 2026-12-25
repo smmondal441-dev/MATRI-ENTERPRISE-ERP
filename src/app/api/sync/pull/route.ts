@@ -615,6 +615,8 @@ export async function GET() {
     // Bill-by-bill allocations: server stores as JSON string; client gets
     // a native JS array. Parse safely — malformed/null → undefined (lump-sum).
     bill_allocations: parseBillAllocations(pick(c, 'billAllocations', 'bill_allocations', null)),
+    // Soft-delete tombstone — old servers without the column default to false.
+    is_deleted: toBoolPull(pick(c, 'isDeleted', 'is_deleted', false)),
     created_at: safeISO(pick(c, 'createdAt', 'created_at', null)),
     isSynced: true,
     synced_at: safeISONullable(pick(c, 'syncedAt', 'synced_at', null)),
@@ -673,6 +675,8 @@ export async function GET() {
       // store damages; null → undefined for Dexie.
       sale_id: saleId != null ? toNum(saleId) : undefined,
       against_invoice_no: againstInvoiceNo != null ? safeStr(againstInvoiceNo) : undefined,
+      // Soft-delete tombstone — old servers without the column default to false.
+      is_deleted: toBoolPull(pick(d, 'isDeleted', 'is_deleted', false)),
       created_at: safeISO(pick(d, 'createdAt', 'created_at', null)),
       isSynced: true,
       synced_at: safeISONullable(pick(d, 'syncedAt', 'synced_at', null)),
@@ -703,6 +707,8 @@ export async function GET() {
       sgst: safeNum(pick(r, 'sgst', 'sgst', 0)),
       total_amount: safeNum(pick(r, 'totalAmount', 'total_amount', 0)),
       reason: safeStrNull(pick(r, 'reason', 'reason', null)) ?? undefined,
+      // Soft-delete tombstone — old servers without the column default to false.
+      is_deleted: toBoolPull(pick(r, 'isDeleted', 'is_deleted', false)),
       created_at: safeISO(pick(r, 'createdAt', 'created_at', null)),
       isSynced: true,
       synced_at: safeISONullable(pick(r, 'syncedAt', 'synced_at', null)),
@@ -734,6 +740,8 @@ export async function GET() {
       restock: toBoolPull(pick(r, 'restock', 'restock', false)),
       return_type: safeStrNull(pick(r, 'returnType', 'return_type', null)) ?? undefined,
       reason: safeStrNull(pick(r, 'reason', 'reason', null)) ?? undefined,
+      // Soft-delete tombstone — old servers without the column default to false.
+      is_deleted: toBoolPull(pick(r, 'isDeleted', 'is_deleted', false)),
       created_at: safeISO(pick(r, 'createdAt', 'created_at', null)),
       isSynced: true,
       synced_at: safeISONullable(pick(r, 'syncedAt', 'synced_at', null)),

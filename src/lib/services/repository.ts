@@ -321,6 +321,18 @@ export const ProductService = {
    * so older UI code continues to work after a DB read.
    */
   async create(p: Omit<Product, 'id' | 'created_at'>): Promise<number> {
+    // ---- Duplicate SKU enforcement ----
+    // The ProductMaster UI already shows a live warning; this is the
+    // service-level backstop (covers programmatic callers such as custom-item
+    // save-to-master and OCR scan imports). Checks ALL rows including
+    // soft-deleted ones so a deleted SKU is never resurrected.
+    const taken = await this.isSkuTaken(p.sku)
+    if (taken) {
+      throw new Error(
+        `DUPLICATE_SKU: SKU "${p.sku}" is already used by another product ` +
+        `(including deleted products). Pick a unique SKU.`
+      )
+    }
     // ---- Loose Product normalization ----
     // When is_loose is true, force conversion_factor = 1 and outer_unit =
     // base_unit so the pricing math stays consistent (per-piece == per-outer
@@ -367,6 +379,16 @@ export const ProductService = {
   },
 
   async update(id: number, p: Partial<Product>): Promise<number> {
+    // ---- Duplicate SKU enforcement (exclude self) ----
+    if (p.sku !== undefined) {
+      const taken = await this.isSkuTaken(p.sku, id)
+      if (taken) {
+        throw new Error(
+          `DUPLICATE_SKU: SKU "${p.sku}" is already used by another product ` +
+          `(including deleted products). Pick a unique SKU.`
+        )
+      }
+    }
     const patch: Partial<Product> = { ...p }
     // ---- P0-03: Prevent Opening Stock Overwrite ----
     // Editing product name, rate, GST, or unit conversion must NEVER wipe
@@ -652,6 +674,17 @@ export const CustomerService = {
   },
 
   async create(c: Omit<Customer, 'id' | 'created_at'>): Promise<number> {
+    // ---- Duplicate customer_id code enforcement ----
+    // The UI already shows a live warning; this is the service-level backstop
+    // (covers programmatic callers + the create path). Checks ALL rows
+    // including soft-deleted ones so a tombstoned code is never resurrected.
+    const taken = await this.isCustomerIdTaken(c.customer_id)
+    if (taken) {
+      throw new Error(
+        `DUPLICATE_CUSTOMER_CODE: Customer code "${c.customer_id}" is already used ` +
+        `(including deleted customers). Pick a unique code.`
+      )
+    }
     const id = await db.customers.add({
       ...c,
       created_at: new Date().toISOString(),
@@ -663,6 +696,16 @@ export const CustomerService = {
   },
 
   async update(id: number, c: Partial<Customer>): Promise<number> {
+    // ---- Duplicate customer_id code enforcement (exclude self) ----
+    if (c.customer_id !== undefined) {
+      const taken = await this.isCustomerIdTaken(c.customer_id, id)
+      if (taken) {
+        throw new Error(
+          `DUPLICATE_CUSTOMER_CODE: Customer code "${c.customer_id}" is already used ` +
+          `by another customer (including deleted ones). Pick a unique code.`
+        )
+      }
+    }
     await db.customers.update(id, {
       ...c,
       isSynced: false,
@@ -889,6 +932,12 @@ export interface PurchaseDraft {
   supplier_name: string
   supplier_gstin?: string
   items: PurchaseDraftItem[]
+  // Duplicate-purchase override: when true, the service does NOT throw on the
+  // duplicate bill_no+supplier+date (or, for blank bill_no, the
+  // supplier+date+product+amount repeat) — the UI has already shown a
+  // warning confirmation naming the conflicting supplier / bill / date /
+  // amount and the operator explicitly chose to save anyway.
+  allowDuplicate?: boolean
 }
 
 export const PurchaseService = {
@@ -900,9 +949,96 @@ export const PurchaseService = {
       .then(rows => sortByDateDesc(rows.filter(r => !r.is_deleted)))
   },
 
-  async create(p: Omit<Purchase, 'id' | 'created_at'>): Promise<number> {
+  /**
+   * Row-level duplicate-purchase guard — used by create() (blank bill_no) and
+   * update() (row edit). Runs INSIDE the caller's Dexie 'rw' transaction.
+   *
+   * Rule: an EXACT repeat is normalized supplier_name + date + product_id
+   * + round2(total_amount). Blank/empty bill_no purchases are NEVER blocked
+   * by a bill-number rule — separate same-day cash purchases (each with a
+   * blank bill_no) only conflict when ALL four fields repeat exactly.
+   * Decimal round2() so floating-point drift can never bypass the check.
+   * Tombstoned (is_deleted === true) purchases are skipped; excludeId
+   * removes the row being edited from consideration.
+   */
+  async assertNoDuplicateRow(
+    p: { supplier_name: string; date: string; product_id: number; total_amount: number },
+    excludeId?: number
+  ): Promise<void> {
+    const supplierNorm = String(p.supplier_name ?? '').trim().toLowerCase()
+    const targetDate = isoBusinessDate(p.date)
+    const targetAmount = round2(p.total_amount)
+    const all = await db.purchases.toArray()
+    const dup = all.find(
+      (r) =>
+        r.id !== excludeId &&
+        r.is_deleted !== true &&
+        String(r.supplier_name ?? '').trim().toLowerCase() === supplierNorm &&
+        isoBusinessDate(r.date) === targetDate &&
+        Number(r.product_id) === Number(p.product_id) &&
+        round2(r.total_amount) === targetAmount
+    )
+    if (dup) {
+      throw new Error(
+        `DUPLICATE_PURCHASE: ${dup.product_name} already has a purchase of ` +
+        `₹${targetAmount.toFixed(2)} from ${dup.supplier_name} on ${targetDate} ` +
+        `(bill ${dup.bill_no || '(blank)'}, id ${dup.id}). ` +
+        `Save anyway only if the operator explicitly confirms this is a genuine repeat purchase.`
+      )
+    }
+  },
+
+  /**
+   * Batch-level duplicate-purchase guard (non-empty bill_no) — used by
+   * createBatch() and single-row create() with a bill number. Runs INSIDE
+   * the caller's Dexie 'rw' transaction.
+   *
+   * Rule: normalized bill_no + normalized supplier_name + date. Multiple
+   * DISTINCT products sharing the same bill_no WITHIN one batch are fine —
+   * this check only matches PRE-EXISTING rows, so re-entering the same
+   * vendor invoice (same bill + supplier + date) is flagged as a possible
+   * duplicate purchase. Blank bill_no NEVER enters this rule.
+   */
+  async assertNoDuplicateBill(
+    p: { bill_no: string; supplier_name: string; date: string }
+  ): Promise<void> {
+    const billNorm = String(p.bill_no ?? '').trim().toUpperCase()
+    if (!billNorm) return
+    const supplierNorm = String(p.supplier_name ?? '').trim().toLowerCase()
+    const targetDate = isoBusinessDate(p.date)
+    const all = await db.purchases.toArray()
+    const dup = all.find(
+      (r) =>
+        r.is_deleted !== true &&
+        String(r.bill_no ?? '').trim().toUpperCase() === billNorm &&
+        String(r.supplier_name ?? '').trim().toLowerCase() === supplierNorm &&
+        isoBusinessDate(r.date) === targetDate
+    )
+    if (dup) {
+      throw new Error(
+        `DUPLICATE_PURCHASE: Bill no ${billNorm} from ${dup.supplier_name} dated ` +
+        `${targetDate} is already recorded (${dup.product_name}, id ${dup.id}). ` +
+        `Save anyway only if the operator explicitly confirms this is a genuine repeat purchase.`
+      )
+    }
+  },
+
+  async create(
+    p: Omit<Purchase, 'id' | 'created_at'>,
+    opts?: { allowDuplicate?: boolean }
+  ): Promise<number> {
     // Add purchase + bump opening stock on the product, all in one transaction.
     const id = await db.transaction('rw', db.purchases, db.products, async () => {
+      // ---- Duplicate guards (check + write are atomic) ----
+      // Skipped when the operator has explicitly confirmed (allowDuplicate).
+      // Non-empty bill_no → bill-level rule; blank bill_no → row-level rule.
+      if (opts?.allowDuplicate !== true) {
+        if (String(p.bill_no ?? '').trim() !== '') {
+          await this.assertNoDuplicateBill(p)
+        } else {
+          await this.assertNoDuplicateRow(p)
+        }
+      }
       const purchaseId = await db.purchases.add({
         ...p,
         // Normalize business dates to YYYY-MM-DD (Change 2)
@@ -958,12 +1094,39 @@ export const PurchaseService = {
     const createdIds: number[] = []
     const now = new Date().toISOString()
     const normalizedDate = isoBusinessDate(draft.date)
+    const billNoTrimmed = String(draft.bill_no ?? '').trim()
 
     await db.transaction(
       'rw',
       db.purchases,
       db.products,
       async () => {
+        // ---- Duplicate guards (check + writes are atomic) ----
+        // SKIPPED entirely when the operator explicitly confirmed via
+        // draft.allowDuplicate (UI warning confirmation → re-call with flag).
+        //
+        // Non-empty bill_no → bill-level rule: flag when PRE-EXISTING rows
+        // already carry the same normalized bill_no + supplier + date.
+        //   NOTE: multiple DISTINCT products sharing the same bill_no WITHIN
+        //   this batch are fine — the check only looks at existing rows.
+        // Blank bill_no → row-level rule per item: normalized supplier +
+        //   date + product_id + round2(total_amount) against existing rows.
+        //   Separate same-day cash purchases with a blank bill_no pass unless
+        //   ALL four fields repeat exactly.
+        if (draft.allowDuplicate !== true) {
+          if (billNoTrimmed !== '') {
+            await this.assertNoDuplicateBill(draft)
+          } else {
+            for (const item of draft.items) {
+              await this.assertNoDuplicateRow({
+                supplier_name: draft.supplier_name,
+                date: normalizedDate,
+                product_id: item.product_id,
+                total_amount: item.total_amount,
+              })
+            }
+          }
+        }
         for (const item of draft.items) {
           // ---- 1. Create the Purchase row ----
           const purchaseId = await db.purchases.add({
@@ -1027,10 +1190,22 @@ export const PurchaseService = {
    *   6. Mark purchase + product isSynced=false.
    * All in one Dexie transaction — atomic rollback on failure.
    */
-  async update(id: number, patch: Omit<Purchase, 'id' | 'created_at'>): Promise<number> {
+  async update(
+    id: number,
+    patch: Omit<Purchase, 'id' | 'created_at'>,
+    opts?: { allowDuplicate?: boolean }
+  ): Promise<number> {
     await db.transaction('rw', db.purchases, db.products, async () => {
       const existing = await db.purchases.get(id)
       if (!existing) throw new Error(`Purchase ${id} not found — cannot edit`)
+
+      // ---- Row-level duplicate guard (exclude this row's own id) ----
+      // On row edit the rule is ALWAYS the row-level one (supplier + date +
+      // product + round2(total)), regardless of bill_no. Skipped when the
+      // operator explicitly confirmed via opts.allowDuplicate.
+      if (opts?.allowDuplicate !== true) {
+        await this.assertNoDuplicateRow(patch, id)
+      }
 
       // Step 1: revert old stock — Decimal subtraction for exact reversal.
       const prod = await db.products.get(existing.product_id)
@@ -1223,6 +1398,12 @@ export interface SaleDraft {
   // Allows the operator to record partial cash receipts (e.g. ₹100 received
   // against a ₹120 bill → ₹20 due).
   paid_amount?: number
+  // Duplicate-bill override: when true, the service does NOT throw on the
+  // same customer_id + date + round2(total_amount) + payment_mode repeat —
+  // the UI has already shown a warning confirmation and the operator
+  // explicitly chose to save anyway. invoice_no duplicates are ALWAYS hard
+  // blocked (regardless of this flag) since an invoice number must be unique.
+  allowDuplicate?: boolean
   items: SaleDraftItem[]
 }
 
@@ -1232,6 +1413,69 @@ export const SaleService = {
     return db.sales
       .toArray()
       .then(rows => sortByDateDesc(rows.filter(r => !r.is_deleted)))
+  },
+
+  /**
+   * Duplicate-sale guard — runs INSIDE the caller's Dexie 'rw' transaction.
+   *
+   * Two rules:
+   *   1. HARD BLOCK on duplicate invoice_no (trimmed, case-sensitive as
+   *      printed on bills) — an invoice number must be unique. Throws
+   *      DUPLICATE_INVOICE regardless of allowDuplicate.
+   *   2. WARNING-GATED block on the exact repeat: same customer_id + date
+   *      + round2(total_amount) + payment_mode. Throws DUPLICATE_SALE
+   *      unless draft.allowDuplicate === true (the UI shows a warning
+   *      confirmation and re-calls with the flag set).
+   *
+   * Tombstoned (is_deleted === true) sales are skipped; `excludeId`
+   * excludes the sale being edited so its own row never counts as its own
+   * duplicate. Decimal round2() on total_amount so floating-point drift
+   * can never bypass the check.
+   */
+  async assertNoDuplicate(
+    draft: SaleDraft,
+    excludeId?: number
+  ): Promise<void> {
+    const invoiceNoNorm = String(draft.invoice_no ?? '').trim()
+    const targetDate = isoBusinessDate(draft.date)
+    const targetAmount = round2(draft.total_amount)
+    const allSales = await db.sales.toArray()
+
+    // ---- Rule 1: hard invoice_no block ----
+    if (invoiceNoNorm) {
+      const invDup = allSales.find(
+        (s) =>
+          s.id !== excludeId &&
+          s.is_deleted !== true &&
+          String(s.invoice_no ?? '').trim() === invoiceNoNorm
+      )
+      if (invDup) {
+        throw new Error(
+          `DUPLICATE_INVOICE: Invoice number ${invoiceNoNorm} is already used by a bill ` +
+          `for ${invDup.customer_name} dated ${invDup.date} (id ${invDup.id}). ` +
+          `Invoice numbers must be unique — edit that bill or use the next number.`
+        )
+      }
+    }
+
+    // ---- Rule 2: warning-gated exact-repeat block ----
+    if (draft.allowDuplicate === true) return
+    const dup = allSales.find(
+      (s) =>
+        s.id !== excludeId &&
+        s.is_deleted !== true &&
+        Number(s.customer_id) === Number(draft.customer_id) &&
+        isoBusinessDate(s.date) === targetDate &&
+        round2(s.total_amount) === targetAmount &&
+        s.payment_mode === draft.payment_mode
+    )
+    if (dup) {
+      throw new Error(
+        `DUPLICATE_SALE: ${draft.customer_name} already has a ${draft.payment_mode} bill of ` +
+        `₹${targetAmount.toFixed(2)} on ${targetDate} (invoice ${dup.invoice_no}, id ${dup.id}). ` +
+        `Save anyway only if the operator explicitly confirms this is a genuine repeat sale.`
+      )
+    }
   },
 
   async get(id: number): Promise<{ sale: Sale; items: SaleItem[] } | undefined> {
@@ -1259,6 +1503,8 @@ export const SaleService = {
 
   async create(draft: SaleDraft): Promise<number> {
     const saleId = await db.transaction('rw', db.sales, db.sale_items, db.products, async () => {
+      // ---- Duplicate guards (check + write are atomic) ----
+      await this.assertNoDuplicate(draft)
       const saleId = await db.sales.add({
         invoice_no: draft.invoice_no,
         // Normalize business date to YYYY-MM-DD (Change 2)
@@ -1362,6 +1608,8 @@ export const SaleService = {
         if (!existing) {
           throw new Error(`Sale ${id} not found — cannot edit`)
         }
+        // ---- Duplicate guards (exclude this sale's own id) ----
+        await this.assertNoDuplicate(draft, saleId)
         // ---- Step 2: restore old stock + collect affected product ids ----
         // SKIP for ad-hoc / unlisted items (product_id null/undefined) — these
         // items have no Product Master row so there's no inventory to restore.
@@ -1823,8 +2071,12 @@ export const SaleService = {
 
 export const CollectionService = {
   // Strict date-wise sorting (newest business date first) — see sortByDateDesc.
+  // Soft-delete aware: tombstoned (is_deleted === true) rows are excluded so
+  // they vanish from the Collections list, Dues and Bill-Dues immediately.
   async all(): Promise<Collection[]> {
-    return db.collections.toArray().then(rows => sortByDateDesc(rows))
+    return db.collections
+      .toArray()
+      .then(rows => sortByDateDesc(rows.filter(r => r.is_deleted !== true)))
   },
 
   async byCustomer(customerId: number): Promise<Collection[]> {
@@ -1832,16 +2084,61 @@ export const CollectionService = {
       .where('customer_id')
       .equals(Number(customerId))
       .toArray()
+      .then(rows => rows.filter(r => r.is_deleted !== true))
+  },
+
+  /**
+   * Duplicate-collection guard — the LIVE BUG fix (Amul Ganapati, 13 Nov 2026,
+   * ₹2,000 Cash entered twice).
+   *
+   * Business rule: a customer may make MULTIPLE payments on the same date, but
+   * must NOT enter the EXACT same amount twice on the same date. Comparison
+   * uses Decimal round2() on both sides so floating-point drift (e.g. 2000.0
+   * vs 2000.0000001) can never bypass the check. Soft-deleted (tombstoned)
+   * rows are skipped; on update the row's own id is excluded.
+   *
+   * MUST be called inside the same Dexie 'rw' transaction as the write, so
+   * the check + add/update are atomic.
+   */
+  async assertNoDuplicate(
+    c: { customer_id: number; customer_name?: string; date: string; amount: number },
+    excludeId?: number
+  ): Promise<void> {
+    const targetDate = isoBusinessDate(c.date)
+    const targetAmount = round2(c.amount)
+    const rows = await db.collections.toArray()
+    const dup = rows.find(
+      (r) =>
+        r.id !== excludeId &&
+        r.is_deleted !== true &&
+        Number(r.customer_id) === Number(c.customer_id) &&
+        isoBusinessDate(r.date) === targetDate &&
+        round2(r.amount) === targetAmount
+    )
+    if (dup) {
+      throw new Error(
+        `DUPLICATE_COLLECTION: ${dup.customer_name} already has a collection of ` +
+        `₹${targetAmount.toFixed(2)} on ${targetDate} (id ${dup.id}, ${dup.payment_mode}). ` +
+        `Multiple payments on the same day are allowed with DIFFERENT amounts — ` +
+        `edit or delete the existing entry instead of re-entering it.`
+      )
+    }
   },
 
   async create(c: Omit<Collection, 'id' | 'created_at'>): Promise<number> {
-    const id = await db.collections.add({
-      ...c,
-      // Normalize business date to YYYY-MM-DD (Change 2)
-      date: isoBusinessDate(c.date),
-      created_at: new Date().toISOString(),
-      isSynced: false,
-      synced_at: null,
+    // The duplicate check + insert run inside ONE Dexie 'rw' transaction so a
+    // double-submit (or a same-tick double-fire of Ctrl+Enter) can never slip
+    // a second identical row between the check and the write.
+    const id = await db.transaction('rw', db.collections, async () => {
+      await this.assertNoDuplicate(c)
+      return db.collections.add({
+        ...c,
+        // Normalize business date to YYYY-MM-DD (Change 2)
+        date: isoBusinessDate(c.date),
+        created_at: new Date().toISOString(),
+        isSynced: false,
+        synced_at: null,
+      })
     })
     scheduleSync('collections')
     return id
@@ -1866,21 +2163,48 @@ export const CollectionService = {
     id: number,
     patch: Partial<Omit<Collection, 'id' | 'created_at'>>
   ): Promise<number> {
-    const updatePayload: Partial<Collection> = { ...patch }
-    // Normalize business date to YYYY-MM-DD if present.
-    if (patch.date !== undefined) {
-      updatePayload.date = isoBusinessDate(patch.date)
+    // Resolve the post-patch record (patch fields override the existing row)
+    // so the duplicate check compares the EFFECTIVE date / amount / customer,
+    // excluding this row's own id.
+    const existing = await db.collections.get(id)
+    if (!existing) {
+      throw new Error(`Collection ${id} not found — cannot edit`)
     }
-    // Mark as un-synced so the SyncService re-pushes the updated collection.
-    updatePayload.isSynced = false
-    updatePayload.synced_at = null
-    await db.collections.update(id, updatePayload)
+    const effective = {
+      customer_id: patch.customer_id ?? existing.customer_id,
+      customer_name: patch.customer_name ?? existing.customer_name,
+      date: patch.date ?? existing.date,
+      amount: patch.amount ?? existing.amount,
+    }
+    await db.transaction('rw', db.collections, async () => {
+      await this.assertNoDuplicate(effective, id)
+      const updatePayload: Partial<Collection> = { ...patch }
+      // Normalize business date to YYYY-MM-DD if present.
+      if (patch.date !== undefined) {
+        updatePayload.date = isoBusinessDate(patch.date)
+      }
+      // Mark as un-synced so the SyncService re-pushes the updated collection.
+      updatePayload.isSynced = false
+      updatePayload.synced_at = null
+      await db.collections.update(id, updatePayload)
+    })
     scheduleSync('collections')
     return id
   },
 
   async remove(id: number): Promise<void> {
-    await db.collections.delete(id)
+    // SOFT DELETE (tombstone) — mirrors ProductService.remove. Previously this
+    // was `db.collections.delete(id)`, a hard local delete with NO tombstone:
+    // sync/pull then re-inserted the row from Turso ("deleted collections
+    // come back"). Now we flip is_deleted=true + isSynced=false so the change
+    // is pushed to Turso, and pull (mapCollection.is_deleted) keeps the row
+    // tombstoned on every device.
+    await db.collections.update(id, {
+      is_deleted: true,
+      isSynced: false,
+      synced_at: null,
+    })
+    scheduleSync('collections')
   },
 }
 
@@ -1942,14 +2266,15 @@ export const InventoryService = {
   async all(): Promise<InventoryRow[]> {
     // Soft-delete aware: exclude deleted products/purchases/sale_items so
     // the derived stock ledger only reflects active records. Damages,
-    // purchase_returns and sales_returns are not part of this soft-delete
-    // task (their interfaces don't carry is_deleted) — left untouched.
+    // purchase_returns and sales_returns now carry is_deleted tombstones too
+    // (v12) — excluded here so a deleted damage/return stops affecting stock
+    // math immediately (the service remove() already restores the stock).
     const products = (await db.products.toArray()).filter(p => !p.is_deleted)
     const purchases = (await db.purchases.toArray()).filter(pu => !pu.is_deleted)
     const saleItems = (await db.sale_items.toArray()).filter(si => !si.is_deleted)
-    const damages = await db.damages.toArray()
-    const purchaseReturns = await db.purchase_returns.toArray()
-    const salesReturns = await db.sales_returns.toArray()
+    const damages = (await db.damages.toArray()).filter(d => d.is_deleted !== true)
+    const purchaseReturns = (await db.purchase_returns.toArray()).filter(pr => pr.is_deleted !== true)
+    const salesReturns = (await db.sales_returns.toArray()).filter(sr => sr.is_deleted !== true)
 
     return products.map((p) => {
       const pid = String(p.id)
@@ -2087,9 +2412,9 @@ export const InventoryService = {
     const products = (await db.products.toArray()).filter((p) => !p.is_deleted)
     const purchases = (await db.purchases.toArray()).filter((p) => !p.is_deleted)
     const saleItems = (await db.sale_items.toArray()).filter((si) => !si.is_deleted)
-    const damages = await db.damages.toArray()
-    const purchaseReturns = await db.purchase_returns.toArray()
-    const salesReturns = await db.sales_returns.toArray()
+    const damages = (await db.damages.toArray()).filter((d) => d.is_deleted !== true)
+    const purchaseReturns = (await db.purchase_returns.toArray()).filter((pr) => pr.is_deleted !== true)
+    const salesReturns = (await db.sales_returns.toArray()).filter((sr) => sr.is_deleted !== true)
 
     let repairedCount = 0
 
@@ -2110,7 +2435,7 @@ export const InventoryService = {
           (d) =>
             String(d.product_id) === pid &&
             d.damage_source !== 'store' &&
-            !(d as any).is_deleted
+            d.is_deleted !== true
         )
         .reduce((s, d) => s + d.total_pcs, 0)
 
@@ -2181,16 +2506,17 @@ export interface CustomerDues {
 
 export const DuesService = {
   async all(): Promise<CustomerDues[]> {
-    // Soft-delete aware: customers and sales are filtered to exclude
-    // is_deleted=true rows. Collection doesn't yet have is_deleted (not
-    // part of this soft-delete task) — filtered defensively with a cast so
-    // future schema changes don't leak deleted collections into dues.
+    // Soft-delete aware: customers, sales, collections and sales_returns are
+    // filtered to exclude is_deleted=true rows (tombstoned collections and
+    // returns no longer count toward dues).
     const customers = (await db.customers.toArray()).filter(c => !c.is_deleted)
     const sales = (await db.sales.toArray()).filter(s => !s.is_deleted)
     const collections = (await db.collections.toArray()).filter(
-      col => !(col as any).is_deleted
+      col => col.is_deleted !== true
     )
-    const salesReturns = await db.sales_returns.toArray()
+    const salesReturns = (await db.sales_returns.toArray()).filter(
+      sr => sr.is_deleted !== true
+    )
     return customers.map((c) => {
       const cid = String(c.id)
       const creditSales = sales
@@ -2332,11 +2658,9 @@ export const BillDuesService = {
     )
 
     // ---- All collections for this customer (we'll walk their allocations) ----
-    // Collection doesn't yet have is_deleted (not part of this soft-delete
-    // task) — filter defensively with a cast so future schema changes don't
-    // leak deleted collections into bill-wise dues.
+    // Tombstoned (is_deleted === true) collections are excluded.
     const custCollections = collections.filter(
-      (c) => String(c.customer_id) === cid && !(c as any).is_deleted
+      (c) => String(c.customer_id) === cid && c.is_deleted !== true
     )
 
     // ---- All store-damages attributed to a bill ----
@@ -2347,7 +2671,6 @@ export const BillDuesService = {
     // Customer filter: prefer customer_id when set, but also accept damages
     // that reference the customer's bills via sale_id → sale.customer_id
     // even if damage.customer_id was not snapshotted.
-    // Damage doesn't yet have is_deleted — filtered defensively with a cast.
     const saleIdToCustomerId = new Map<string, string>()
     for (const s of sales) {
       saleIdToCustomerId.set(String(s.id), String(s.customer_id))
@@ -2356,7 +2679,7 @@ export const BillDuesService = {
     const billLinkedDamages = damages.filter((d) => {
       // Only store-damages adjust bill dues
       if (d.damage_source !== 'store') return false
-      if ((d as any).is_deleted) return false
+      if (d.is_deleted === true) return false
       // Must have at least one bill reference
       if (d.sale_id == null && !d.against_invoice_no) return false
       // Customer scoping: include if damage.customer_id matches, OR if the
@@ -2404,6 +2727,8 @@ export const BillDuesService = {
     // deduct from the invoice's net payable.
     const returnBySaleId = new Map<string, number>()
     for (const ret of salesReturns) {
+      // Tombstoned (is_deleted === true) returns are excluded.
+      if (ret.is_deleted === true) continue
       if (ret.original_sale_id != null) {
         const sid = String(ret.original_sale_id)
         returnBySaleId.set(sid, (returnBySaleId.get(sid) ?? 0) + (ret.total_amount ?? 0))
@@ -2566,21 +2891,49 @@ export const SettingsService = {
 
 export const DamageService = {
   // Strict date-wise sorting (newest business date first) — see sortByDateDesc.
+  // Soft-delete aware: tombstoned (is_deleted === true) damage rows are excluded.
   async all(): Promise<Damage[]> {
-    return db.damages.toArray().then(rows => sortByDateDesc(rows))
+    return db.damages
+      .toArray()
+      .then(rows => sortByDateDesc(rows.filter(r => r.is_deleted !== true)))
   },
 
   async create(d: Omit<Damage, 'id' | 'created_at'>): Promise<number> {
     const damageId = await db.transaction('rw', db.damages, db.products, async () => {
+      // ---- Duplicate-damage guard (inside the same transaction) ----
+      // Blocks an EXACT repeat: same date + product + damage_source + reason
+      // + round2(total_pcs). damage_source is part of the key so a same-day
+      // GODOWN damage and a STORE damage for the same product never falsely
+      // conflict. Decimal round2() on total_pcs so float drift can't bypass.
+      // Tombstoned rows skipped; no self id to exclude on create.
+      const source: 'godown' | 'store' =
+        d.damage_source === 'store' ? 'store' : 'godown'
+      const targetDate = isoBusinessDate(d.date)
+      const targetPcs = round2(d.total_pcs)
+      const allDamages = await db.damages.toArray()
+      const dup = allDamages.find(
+        (r) =>
+          r.is_deleted !== true &&
+          isoBusinessDate(r.date) === targetDate &&
+          Number(r.product_id) === Number(d.product_id) &&
+          (r.damage_source === 'store' ? 'store' : 'godown') === source &&
+          (r.reason ?? '') === (d.reason ?? '') &&
+          round2(r.total_pcs) === targetPcs
+      )
+      if (dup) {
+        throw new Error(
+          `DUPLICATE_DAMAGE: ${dup.product_name} already has a ${source} damage ` +
+          `of ${targetPcs} Pcs (${dup.reason}) on ${targetDate} (id ${dup.id}). ` +
+          `Edit or delete that entry instead of re-entering it.`
+        )
+      }
       const prod = await db.products.get(d.product_id)
       // Compute the cost value at the moment of damage using the persisted
       // per-piece purchase rate (falls back to derived rate for legacy rows)
       const perPiece = prod ? getPurchaseRatePerPiece(prod) : 0
       const expenseValue = perPiece * d.total_pcs
-      // Upgrade 3 — resolve the damage source. Defaults to 'godown' for
-      // backward compatibility (undefined / missing field on legacy callers).
-      const source: 'godown' | 'store' =
-        d.damage_source === 'store' ? 'store' : 'godown'
+      // (`source` was already resolved above for the duplicate guard —
+      // 'godown' by default for backward compatibility.)
       const damageId = await db.damages.add({
         ...d,
         // Normalize business date to YYYY-MM-DD (Change 2)
@@ -2621,6 +2974,10 @@ export const DamageService = {
   async remove(id: number): Promise<void> {
     const damage = await db.damages.get(id)
     if (!damage) return
+    // IDEMPOTENT: if the row is already tombstoned, do nothing — the godown
+    // stock reversal must run exactly ONCE even if remove() is called again
+    // (double-click on the delete button / repeated delete calls).
+    if (damage.is_deleted === true) return
     await db.transaction('rw', db.damages, db.products, async () => {
       // Upgrade 3 — only restore godown stock if the original damage had
       // actually deducted it (i.e. damage_source === 'godown'). Legacy rows
@@ -2637,13 +2994,23 @@ export const DamageService = {
           })
         }
       }
-      await db.damages.delete(id)
+      // SOFT DELETE (tombstone) — was `db.damages.delete(id)` (hard delete,
+      // no tombstone): sync/pull re-inserted the row from Turso after deletion.
+      // Now the tombstone propagates to Turso (damages.is_deleted) so a re-pull
+      // can never resurrect the deleted damage.
+      await db.damages.update(id, {
+        is_deleted: true,
+        isSynced: false,
+        synced_at: null,
+      })
     })
     scheduleSync('products')
+    scheduleSync('damages')
   },
 
   async totals(): Promise<{ count: number; totalExpense: number; totalPcs: number }> {
-    const all = await db.damages.toArray()
+    // Soft-delete aware: tombstoned damage rows are excluded from the totals.
+    const all = (await db.damages.toArray()).filter(d => d.is_deleted !== true)
     return {
       count: all.length,
       totalExpense: all.reduce((s, d) => s + d.expense_value, 0),
@@ -2659,8 +3026,11 @@ export const DamageService = {
 
 export const PurchaseReturnService = {
   // Strict date-wise sorting (newest business date first) — see sortByDateDesc.
+  // Soft-delete aware: tombstoned (is_deleted === true) rows are excluded.
   async all(): Promise<PurchaseReturn[]> {
-    return db.purchase_returns.toArray().then(rows => sortByDateDesc(rows))
+    return db.purchase_returns
+      .toArray()
+      .then(rows => sortByDateDesc(rows.filter(r => r.is_deleted !== true)))
   },
 
   async nextReturnNo(): Promise<string> {
@@ -2682,6 +3052,26 @@ export const PurchaseReturnService = {
 
   async create(r: Omit<PurchaseReturn, 'id' | 'created_at' | 'return_no'>): Promise<number> {
     const returnId = await db.transaction('rw', db.purchase_returns, db.products, async () => {
+      // ---- Duplicate-return guard (inside the same transaction) ----
+      // Blocks an EXACT repeat: same date + product_id + round2(total_amount).
+      // Decimal round2() so float drift can't bypass; tombstoned rows skipped.
+      const targetDate = isoBusinessDate(r.date)
+      const targetAmount = round2(r.total_amount)
+      const allReturns = await db.purchase_returns.toArray()
+      const dup = allReturns.find(
+        (row) =>
+          row.is_deleted !== true &&
+          isoBusinessDate(row.date) === targetDate &&
+          Number(row.product_id) === Number(r.product_id) &&
+          round2(row.total_amount) === targetAmount
+      )
+      if (dup) {
+        throw new Error(
+          `DUPLICATE_PURCHASE_RETURN: ${dup.product_name} already has a return of ` +
+          `₹${targetAmount.toFixed(2)} to ${dup.supplier_name} on ${targetDate} (id ${dup.id}). ` +
+          `Edit or delete that entry instead of re-entering it.`
+        )
+      }
       const prod = await db.products.get(r.product_id)
       const returnNo = await this.nextReturnNo()
       const returnId = await db.purchase_returns.add({
@@ -2711,6 +3101,9 @@ export const PurchaseReturnService = {
   async remove(id: number): Promise<void> {
     const ret = await db.purchase_returns.get(id)
     if (!ret) return
+    // IDEMPOTENT: if already tombstoned, do nothing — the stock restore must
+    // run exactly ONCE even if remove() is called repeatedly.
+    if (ret.is_deleted === true) return
     await db.transaction('rw', db.purchase_returns, db.products, async () => {
       const prod = await db.products.get(ret.product_id)
       if (prod) {
@@ -2721,9 +3114,17 @@ export const PurchaseReturnService = {
           synced_at: null,
         })
       }
-      await db.purchase_returns.delete(id)
+      // SOFT DELETE (tombstone) — was `db.purchase_returns.delete(id)` (hard
+      // delete, no tombstone): sync/pull re-inserted the row from Turso. Now
+      // the tombstone propagates to Turso so a re-pull can't resurrect it.
+      await db.purchase_returns.update(id, {
+        is_deleted: true,
+        isSynced: false,
+        synced_at: null,
+      })
     })
     scheduleSync('products')
+    scheduleSync('purchase_returns')
   },
 }
 
@@ -2735,8 +3136,11 @@ export const PurchaseReturnService = {
 
 export const SalesReturnService = {
   // Strict date-wise sorting (newest business date first) — see sortByDateDesc.
+  // Soft-delete aware: tombstoned (is_deleted === true) rows are excluded.
   async all(): Promise<SalesReturn[]> {
-    return db.sales_returns.toArray().then(rows => sortByDateDesc(rows))
+    return db.sales_returns
+      .toArray()
+      .then(rows => sortByDateDesc(rows.filter(r => r.is_deleted !== true)))
   },
 
   async nextReturnNo(): Promise<string> {
@@ -2781,6 +3185,30 @@ export const SalesReturnService = {
 
   async create(r: Omit<SalesReturn, 'id' | 'created_at' | 'return_no'>): Promise<number> {
     const returnId = await db.transaction('rw', db.sales_returns, db.products, async () => {
+      // ---- Duplicate-return guard (inside the same transaction) ----
+      // Blocks an EXACT repeat: same date + product_id + round2(total_amount)
+      // (+ original_sale_id when the new row carries one, so returns against
+      // DIFFERENT invoices for the same product never falsely conflict).
+      // Decimal round2() so float drift can't bypass; tombstoned rows skipped.
+      const targetDate = isoBusinessDate(r.date)
+      const targetAmount = round2(r.total_amount)
+      const allReturns = await db.sales_returns.toArray()
+      const dup = allReturns.find(
+        (row) =>
+          row.is_deleted !== true &&
+          isoBusinessDate(row.date) === targetDate &&
+          Number(row.product_id) === Number(r.product_id) &&
+          round2(row.total_amount) === targetAmount &&
+          (r.original_sale_id == null ||
+            Number(row.original_sale_id) === Number(r.original_sale_id))
+      )
+      if (dup) {
+        throw new Error(
+          `DUPLICATE_SALES_RETURN: ${dup.product_name} already has a return of ` +
+          `₹${targetAmount.toFixed(2)} from ${dup.customer_name} on ${targetDate} (id ${dup.id}). ` +
+          `Edit or delete that entry instead of re-entering it.`
+        )
+      }
       const prod = await db.products.get(r.product_id)
       const returnNo = await this.nextReturnNo()
       const returnId = await db.sales_returns.add({
@@ -2810,6 +3238,9 @@ export const SalesReturnService = {
   async remove(id: number): Promise<void> {
     const ret = await db.sales_returns.get(id)
     if (!ret) return
+    // IDEMPOTENT: if already tombstoned, do nothing — the stock reversal must
+    // run exactly ONCE even if remove() is called repeatedly.
+    if (ret.is_deleted === true) return
     await db.transaction('rw', db.sales_returns, db.products, async () => {
       if (ret.restock) {
         const prod = await db.products.get(ret.product_id)
@@ -2822,9 +3253,17 @@ export const SalesReturnService = {
           })
         }
       }
-      await db.sales_returns.delete(id)
+      // SOFT DELETE (tombstone) — was `db.sales_returns.delete(id)` (hard
+      // delete, no tombstone): sync/pull re-inserted the row from Turso. Now
+      // the tombstone propagates to Turso so a re-pull can't resurrect it.
+      await db.sales_returns.update(id, {
+        is_deleted: true,
+        isSynced: false,
+        synced_at: null,
+      })
     })
     scheduleSync('products')
+    scheduleSync('sales_returns')
   },
 }
 

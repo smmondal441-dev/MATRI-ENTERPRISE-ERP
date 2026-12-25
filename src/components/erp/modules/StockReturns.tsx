@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useRef } from 'react'
 import {
   useProducts,
   useCustomers,
@@ -103,6 +103,11 @@ function PurchaseReturnTab() {
   const returns = usePurchaseReturns()
   const { toast } = useToast()
 
+  // Synchronous double-submit lock — a double-click on Record cannot start a
+  // parallel create (React state is async and can't block the 2nd call).
+  const savingRef = useRef(false)
+  const [saving, setSaving] = useState(false)
+
   const [date, setDate] = useState(todayISO())
   const [supplierName, setSupplierName] = useState('')
   const [supplierGstin, setSupplierGstin] = useState('')
@@ -140,6 +145,7 @@ function PurchaseReturnTab() {
   }
 
   const save = async () => {
+    if (savingRef.current) return
     if (!selectedProduct || !supplierName) {
       toast({
         title: 'Missing fields',
@@ -155,6 +161,8 @@ function PurchaseReturnTab() {
     if (totalPcs > selectedProduct.opening_stock_pcs) {
       if (!confirm(`Return qty (${totalPcs} Pcs) exceeds current stock (${selectedProduct.opening_stock_pcs} Pcs). Continue?`)) return
     }
+    savingRef.current = true
+    setSaving(true)
     try {
       await PurchaseReturnService.create({
         date,
@@ -183,7 +191,19 @@ function PurchaseReturnTab() {
       })
       resetForm()
     } catch (e) {
-      toast({ title: 'Save failed', description: String(e), variant: 'destructive' })
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_PURCHASE_RETURN:')) {
+        toast({
+          title: 'Duplicate purchase return blocked',
+          description: msg.replace('DUPLICATE_PURCHASE_RETURN:', '').trim(),
+          variant: 'destructive',
+        })
+      } else {
+        toast({ title: 'Save failed', description: msg, variant: 'destructive' })
+      }
+    } finally {
+      savingRef.current = false
+      setSaving(false)
     }
   }
 
@@ -307,8 +327,8 @@ function PurchaseReturnTab() {
           )}
 
           <div className="flex flex-wrap gap-2">
-            <Button onClick={save}>
-              <Plus className="mr-1 h-4 w-4" /> Record Purchase Return
+            <Button onClick={save} disabled={saving}>
+              {saving ? 'Saving…' : <><Plus className="mr-1 h-4 w-4" /> Record Purchase Return</>}
             </Button>
             <Button variant="outline" onClick={resetForm}>
               <RotateCcw className="mr-1 h-4 w-4" /> Reset
@@ -396,6 +416,10 @@ function SalesReturnTab() {
   const sales = useSales()
   const returns = useSalesReturns()
   const { toast } = useToast()
+
+  // Synchronous double-submit lock — see PurchaseReturnTab.savingRef.
+  const savingRef = useRef(false)
+  const [saving, setSaving] = useState(false)
 
   const [date, setDate] = useState(todayISO())
   const [customerId, setCustomerId] = useState('')
@@ -517,6 +541,7 @@ function SalesReturnTab() {
   }
 
   const save = async () => {
+    if (savingRef.current) return
     if (!customer || !invoiceId) {
       toast({
         title: 'Missing fields',
@@ -530,6 +555,8 @@ function SalesReturnTab() {
       toast({ title: 'No items to return', description: 'Enter a return quantity for at least one item.', variant: 'destructive' })
       return
     }
+    savingRef.current = true
+    setSaving(true)
     try {
       // Generate Credit Note number for damage returns, regular SR- for fresh returns
       const returnNo = returnType === 'damage'
@@ -576,7 +603,19 @@ function SalesReturnTab() {
       })
       resetForm()
     } catch (e) {
-      toast({ title: 'Save failed', description: String(e), variant: 'destructive' })
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_SALES_RETURN:')) {
+        toast({
+          title: 'Duplicate sales return blocked',
+          description: msg.replace('DUPLICATE_SALES_RETURN:', '').trim(),
+          variant: 'destructive',
+        })
+      } else {
+        toast({ title: 'Save failed', description: msg, variant: 'destructive' })
+      }
+    } finally {
+      savingRef.current = false
+      setSaving(false)
     }
   }
 
@@ -786,8 +825,8 @@ function SalesReturnTab() {
               <Input value={reason} onChange={(e) => setReason(e.target.value)} />
             </Field>
             <div className="flex items-end gap-2">
-              <Button onClick={save} disabled={returnTotals.totalPcs === 0}>
-                <Plus className="mr-1 h-4 w-4" /> {returnType === 'damage' ? 'Record Damage Claim' : 'Record Sales Return'}
+              <Button onClick={save} disabled={saving || returnTotals.totalPcs === 0}>
+                {saving ? 'Saving…' : <><Plus className="mr-1 h-4 w-4" /> {returnType === 'damage' ? 'Record Damage Claim' : 'Record Sales Return'}</>}
               </Button>
               <Button variant="outline" onClick={resetForm}>
                 <RotateCcw className="mr-1 h-4 w-4" /> Reset

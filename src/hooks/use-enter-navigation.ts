@@ -27,6 +27,13 @@ export function useEnterNavigation({ onSubmit }: UseEnterNavigationOptions = {})
       // Only handle Enter
       if (e.key !== 'Enter') return
 
+      // Ctrl+Enter / Cmd+Enter is NOT navigation — it is the global "save &
+      // print" shortcut handled by the module's own window keydown listener.
+      // Without this guard, a single Ctrl+Enter keypress fired BOTH this
+      // navigation/submit handler AND the window listener in the same tick,
+      // double-calling save() (double-submit duplicate bills).
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+
       const target = e.target as HTMLElement
       // Only intercept on form fields
       const tag = target.tagName.toLowerCase()

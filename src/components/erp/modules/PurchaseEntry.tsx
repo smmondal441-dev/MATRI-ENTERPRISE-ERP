@@ -125,14 +125,20 @@ export function PurchaseEntry() {
   // last field it triggers saveInvoice(). Ctrl+Enter (or Cmd+Enter) saves
   // from anywhere in the form. The hook is scoped to the form via the
   // data-enter-scope attribute on the wrapper div below.
+  //
+  // STALE-CLOSURE FIX: the window keydown listener used to capture the
+  // FIRST-render saveInvoice (deps []), so a Ctrl+Enter later saved a
+  // purchase built from STALE state. saveInvoiceRef now always points at
+  // the latest render's function so the listener never goes stale.
+  const saveInvoiceRef = useRef<((opts?: { allowDuplicate?: boolean }) => Promise<void>) | null>(null)
   const { onKeyDown: onEnterKeyDown } = useEnterNavigation({
-    onSubmit: () => { void saveInvoice() },
+    onSubmit: () => { void saveInvoiceRef.current?.() },
   })
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault()
-        void saveInvoice()
+        void saveInvoiceRef.current?.()
       }
     }
     // Bind on window so Ctrl+Enter works even when focus is on a Combobox
@@ -636,11 +642,17 @@ export function PurchaseEntry() {
   }
 
   // ---- Save: validates header + cart, then calls createBatch ----
-  const saveInvoice = async () => {
-    if (!billNo || !supplierName) {
+  // ---- In-flight double-submit lock (synchronous useRef guard) ----
+  const savingRef = useRef(false)
+  const [saving, setSaving] = useState(false)
+
+  const saveInvoice = async (opts?: { allowDuplicate?: boolean }) => {
+    if (savingRef.current) return
+    if (!supplierName) {
       toast({
         title: 'Missing invoice details',
-        description: 'Invoice Number and Vendor Name are required.',
+        description:
+          'Vendor Name is required. Invoice Number may be left blank for cash purchases (no vendor bill).',
         variant: 'destructive',
       })
       return
@@ -675,6 +687,8 @@ export function PurchaseEntry() {
       })
       if (!proceed) return
     }
+    savingRef.current = true
+    setSaving(true)
     try {
       const ids = await PurchaseService.createBatch({
         bill_no: billNo,
@@ -682,6 +696,8 @@ export function PurchaseEntry() {
         supplier_name: supplierName,
         supplier_gstin: supplierGstin || undefined,
         items: computedItems,
+        // Duplicate override — only set on the operator-confirmed retry.
+        allowDuplicate: opts?.allowDuplicate === true,
       })
       toast({
         title: 'Purchase invoice saved',
@@ -689,13 +705,48 @@ export function PurchaseEntry() {
       })
       resetForm()
     } catch (e) {
-      toast({
-        title: 'Save failed',
-        description: String(e),
-        variant: 'destructive',
-      })
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_PURCHASE:') && opts?.allowDuplicate !== true) {
+        // Clear warning confirmation naming the conflicting supplier, bill
+        // no, date and amount — the operator must explicitly confirm before
+        // a potential duplicate purchase is saved (genuine repeat purchases
+        // are NOT silently blocked).
+        savingRef.current = false
+        const proceed = await confirm({
+          title: 'Possible duplicate purchase',
+          description:
+            msg.replace('DUPLICATE_PURCHASE:', '').trim() +
+            ' Save this purchase anyway?',
+          confirmLabel: 'Save anyway',
+          destructive: true,
+        })
+        if (proceed) {
+          await saveInvoice({ allowDuplicate: true })
+        }
+      } else if (msg.startsWith('DUPLICATE_PURCHASE:')) {
+        toast({
+          title: 'Duplicate purchase blocked',
+          description: msg,
+          variant: 'destructive',
+        })
+      } else {
+        toast({
+          title: 'Save failed',
+          description: msg,
+          variant: 'destructive',
+        })
+      }
+    } finally {
+      savingRef.current = false
+      setSaving(false)
     }
   }
+
+  // Keep the ref pointed at the LATEST render's saveInvoice (stale-closure
+  // fix for the window Ctrl+Enter listener + Enter-navigation onSubmit).
+  useEffect(() => {
+    saveInvoiceRef.current = saveInvoice
+  })
 
   const removePurchase = async (id: number, bill: string) => {
     // Non-blocking confirm dialog (replaces window.confirm).
@@ -723,6 +774,8 @@ export function PurchaseEntry() {
   const [editMfg, setEditMfg] = useState('')
   const [editExpiry, setEditExpiry] = useState('')
   const [editSaving, setEditSaving] = useState(false)
+  // Synchronous double-submit lock for the edit dialog (double-click guard).
+  const editSavingLockRef = useRef(false)
 
   const openEdit = (p: any) => {
     setEditPurchase(p)
@@ -762,8 +815,11 @@ export function PurchaseEntry() {
     return { prod, isLoose, cf: safeCf, totalPcs, taxable, cgst, sgst, total }
   }
 
-  const saveEdit = async () => {
+  const saveEdit = async (opts?: { allowDuplicate?: boolean }) => {
     if (!editPurchase) return
+    // Synchronous double-submit lock — checked before any work.
+    if (editSavingLockRef.current) return
+    editSavingLockRef.current = true
     setEditSaving(true)
     try {
       // Recalculate from the edited fields — rate, qty, GST and the newly
@@ -771,27 +827,32 @@ export function PurchaseEntry() {
       const { prod, isLoose, totalPcs, taxable, cgst, sgst, total } =
         computeEditTotals()
 
-      await PurchaseService.update(editPurchase.id!, {
-        bill_no: editPurchase.bill_no,
-        date: editDate || editPurchase.date,
-        supplier_name: editPurchase.supplier_name,
-        supplier_gstin: editPurchase.supplier_gstin,
-        product_id: editPurchase.product_id,
-        product_sku: editPurchase.product_sku,
-        product_name: editPurchase.product_name,
-        hsn_code: editPurchase.hsn_code,
-        bag_qty: isLoose ? 0 : editBagQty,
-        pcs_qty: editPcsQty,
-        total_pcs: totalPcs,
-        purchase_rate: editRate,
-        gst_percent: editGst,
-        taxable_amount: taxable,
-        cgst,
-        sgst,
-        total_amount: total,
-        mfg_date: editMfg || undefined,
-        expiry_date: editExpiry || undefined,
-      })
+      await PurchaseService.update(
+        editPurchase.id!,
+        {
+          bill_no: editPurchase.bill_no,
+          date: editDate || editPurchase.date,
+          supplier_name: editPurchase.supplier_name,
+          supplier_gstin: editPurchase.supplier_gstin,
+          product_id: editPurchase.product_id,
+          product_sku: editPurchase.product_sku,
+          product_name: editPurchase.product_name,
+          hsn_code: editPurchase.hsn_code,
+          bag_qty: isLoose ? 0 : editBagQty,
+          pcs_qty: editPcsQty,
+          total_pcs: totalPcs,
+          purchase_rate: editRate,
+          gst_percent: editGst,
+          taxable_amount: taxable,
+          cgst,
+          sgst,
+          total_amount: total,
+          mfg_date: editMfg || undefined,
+          expiry_date: editExpiry || undefined,
+        },
+        // Duplicate override — only set on the operator-confirmed retry.
+        { allowDuplicate: opts?.allowDuplicate === true }
+      )
       toast({
         title: 'Purchase updated',
         description: `${editPurchase.bill_no} — stock & totals adjusted${
@@ -802,12 +863,37 @@ export function PurchaseEntry() {
       })
       setEditPurchase(null)
     } catch (e) {
-      toast({
-        title: 'Update failed',
-        description: String(e),
-        variant: 'destructive',
-      })
+      const msg = String(e instanceof Error ? e.message : e)
+      if (msg.startsWith('DUPLICATE_PURCHASE:') && opts?.allowDuplicate !== true) {
+        // Row-edit duplicate — same supplier + date + product + amount as
+        // another row. Operator must explicitly confirm saving anyway.
+        editSavingLockRef.current = false
+        const proceed = await confirm({
+          title: 'Possible duplicate purchase',
+          description:
+            msg.replace('DUPLICATE_PURCHASE:', '').trim() +
+            ' Save this edit anyway?',
+          confirmLabel: 'Save anyway',
+          destructive: true,
+        })
+        if (proceed) {
+          await saveEdit({ allowDuplicate: true })
+        }
+      } else if (msg.startsWith('DUPLICATE_PURCHASE:')) {
+        toast({
+          title: 'Duplicate purchase blocked',
+          description: msg,
+          variant: 'destructive',
+        })
+      } else {
+        toast({
+          title: 'Update failed',
+          description: msg,
+          variant: 'destructive',
+        })
+      }
     } finally {
+      editSavingLockRef.current = false
       setEditSaving(false)
     }
   }
@@ -1157,8 +1243,17 @@ export function PurchaseEntry() {
                 <Button variant="outline" onClick={resetForm}>
                   <RotateCcw className="mr-1 h-4 w-4" /> Reset
                 </Button>
-                <Button onClick={saveInvoice} size="lg">
-                  <Save className="mr-2 h-4 w-4" /> Save Purchase Invoice
+                <Button onClick={() => void saveInvoice()} size="lg" disabled={saving}>
+                  {saving ? (
+                    <>
+                      <div className="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-primary-foreground border-t-transparent" />
+                      Saving…
+                    </>
+                  ) : (
+                    <>
+                      <Save className="mr-2 h-4 w-4" /> Save Purchase Invoice
+                    </>
+                  )}
                 </Button>
               </div>
             </div>
@@ -1488,7 +1583,7 @@ export function PurchaseEntry() {
               <Button variant="outline" onClick={() => setEditPurchase(null)}>
                 Cancel
               </Button>
-              <Button onClick={saveEdit} disabled={editSaving}>
+              <Button onClick={() => void saveEdit()} disabled={editSaving}>
                 {editSaving ? (
                   <div className="mr-1 h-4 w-4 animate-spin rounded-full border-2 border-primary-foreground border-t-transparent" />
                 ) : (

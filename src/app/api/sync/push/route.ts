@@ -219,10 +219,19 @@ function isBigIntField(camelName: string): boolean {
 //   Purchase.isDeleted
 //   Sale.isDeleted
 //   SaleItem.isDeleted
+//   Collection.isDeleted   ← NEW (tombstone soft-delete)
+//   Damage.isDeleted       ← NEW (tombstone soft-delete)
 //   Damage.damageSource  ← String, NOT Boolean (do not coerce)
+//   PurchaseReturn.isDeleted ← NEW (tombstone soft-delete)
 //   SalesReturn.restock  ← Boolean (the one that was failing before this fix)
 //   SalesReturn.isDeleted (via the convention `is*` prefix)
-//   PurchaseReturn.isDeleted (via the convention `is*` prefix)
+//
+// All four NEW is_deleted columns flow through isBooleanField() below
+// (camelKey 'isDeleted' starts with 'is' + uppercase letter) and are
+// strictly coerced via toBool(rawVal) — true/"true"/1/"1" → true,
+// false/"false"/0/"0"/undefined → false. The Dexie client sends the
+// snake_case key `is_deleted`; snakeToCamel converts it to `isDeleted`
+// before the boolean check, so NO per-entity override is needed.
 //
 // `isBooleanField()` previously only matched fields starting with `is`, which
 // meant `restock` fell through to the String fallback and got coerced to the
@@ -391,18 +400,16 @@ async function dynamicUpsert(
   // Always set syncedAt
   data.syncedAt = new Date()
 
-  // ---- SPECIAL CASE: sale_items orphan cleanup ----
-  // When upserting a Sale, delete all existing sale_items first to prevent
-  // orphaned duplicates from previous edits.
-  if (model === db.sale) {
-    try {
-      await db.saleItem.deleteMany({
-        where: { saleLocalId: localId },
-      })
-    } catch (e: any) {
-      console.warn(`[sync/push] Failed to clear old sale_items for sale ${localId}:`, e?.message)
-    }
-  }
+  // NOTE — sale header edits must NOT wipe server sale_items.
+  // The old unconditional `db.saleItem.deleteMany({ where: { saleLocalId } })`
+  // here was a DATA-LOSS bug: pushing a sale-header edit with zero (or only
+  // a few pending) sale_items in the batch deleted ALL already-synced server
+  // sale_items for that sale. Since the local copies were isSynced=true, they
+  // were never re-pushed → the line items were permanently lost on Turso.
+  // Each SaleItem is now upserted independently below via its own localId
+  // identity (`where: { localId }`), and SaleService.update() locally
+  // soft-deletes old items (is_deleted tombstones) which are pushed as their
+  // own rows — so the server reflects exactly what the client has.
 
   await model.upsert({
     where: { localId },
