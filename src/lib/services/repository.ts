@@ -11,6 +11,7 @@
 import { db } from '@/lib/db/dexie'
 import { scheduleSync } from '@/lib/services/sync'
 import { sortByDateDesc } from '@/lib/utils/format'
+import { normalizeBillNo, normalizePartyName, similarPartyName } from '@/lib/utils/normalize'
 import Decimal from 'decimal.js'
 import type {
   Product,
@@ -953,36 +954,46 @@ export const PurchaseService = {
    * Row-level duplicate-purchase guard — used by create() (blank bill_no) and
    * update() (row edit). Runs INSIDE the caller's Dexie 'rw' transaction.
    *
-   * Rule: an EXACT repeat is normalized supplier_name + date + product_id
-   * + round2(total_amount). Blank/empty bill_no purchases are NEVER blocked
-   * by a bill-number rule — separate same-day cash purchases (each with a
-   * blank bill_no) only conflict when ALL four fields repeat exactly.
-   * Decimal round2() so floating-point drift can never bypass the check.
+   * Rule: an EXACT repeat is normalizePartyName(supplier_name) + date
+   * + product_id + round2(total_pcs) + round2(total_amount). Blank/empty
+   * bill_no purchases are NEVER blocked by a bill-number rule — separate
+   * same-day cash purchases (each with a blank bill_no) only conflict when
+   * ALL five fields repeat. Decimal round2() so floating-point drift can
+   * never bypass the check. total_pcs is part of the key so same-product
+   * lines with different quantities are never falsely flagged.
    * Tombstoned (is_deleted === true) purchases are skipped; excludeId
    * removes the row being edited from consideration.
    */
   async assertNoDuplicateRow(
-    p: { supplier_name: string; date: string; product_id: number; total_amount: number },
+    p: {
+      supplier_name: string
+      date: string
+      product_id: number
+      total_pcs: number
+      total_amount: number
+    },
     excludeId?: number
   ): Promise<void> {
-    const supplierNorm = String(p.supplier_name ?? '').trim().toLowerCase()
+    const supplierNorm = normalizePartyName(p.supplier_name)
     const targetDate = isoBusinessDate(p.date)
     const targetAmount = round2(p.total_amount)
+    const targetPcs = round2(p.total_pcs)
     const all = await db.purchases.toArray()
     const dup = all.find(
       (r) =>
         r.id !== excludeId &&
         r.is_deleted !== true &&
-        String(r.supplier_name ?? '').trim().toLowerCase() === supplierNorm &&
+        normalizePartyName(r.supplier_name) === supplierNorm &&
         isoBusinessDate(r.date) === targetDate &&
         Number(r.product_id) === Number(p.product_id) &&
+        round2(r.total_pcs) === targetPcs &&
         round2(r.total_amount) === targetAmount
     )
     if (dup) {
       throw new Error(
         `DUPLICATE_PURCHASE: ${dup.product_name} already has a purchase of ` +
-        `₹${targetAmount.toFixed(2)} from ${dup.supplier_name} on ${targetDate} ` +
-        `(bill ${dup.bill_no || '(blank)'}, id ${dup.id}). ` +
+        `₹${targetAmount.toFixed(2)} (${targetPcs} pcs) from ${dup.supplier_name} on ` +
+        `${targetDate} (bill ${dup.bill_no || '(blank)'}, id ${dup.id}). ` +
         `Save anyway only if the operator explicitly confirms this is a genuine repeat purchase.`
       )
     }
@@ -993,25 +1004,34 @@ export const PurchaseService = {
    * createBatch() and single-row create() with a bill number. Runs INSIDE
    * the caller's Dexie 'rw' transaction.
    *
-   * Rule: normalized bill_no + normalized supplier_name + date. Multiple
-   * DISTINCT products sharing the same bill_no WITHIN one batch are fine —
-   * this check only matches PRE-EXISTING rows, so re-entering the same
-   * vendor invoice (same bill + supplier + date) is flagged as a possible
-   * duplicate purchase. Blank bill_no NEVER enters this rule.
+   * Two tiers:
+   *   1. EXACT — normalizeBillNo(bill_no) + normalizePartyName(supplier) +
+      date
+   *      ('SD2026-2027/01' ≡ 'SD/2026-2027/01'; 'S D Enterprise' ≡
+   *      'S DEnterprise') → DUPLICATE_PURCHASE (confirm-gated).
+   *   2. NEAR — same normalizeBillNo + date but merely a FUZZY-similar
+   *      supplier ('S D Enterprise' vs 'S D Enterprice' — one-letter typo) →
+   *      DUPLICATE_PURCHASE_NEAR (review modal in the UI). The fuzzy tier
+   *      never fires for short names (both normalized names must be ≥ 5
+   *      chars — 'Dukes' vs 'Duke' stays unrelated).
+   *
+   * Multiple DISTINCT products sharing the same bill_no WITHIN one batch
+   * are fine — this check only matches PRE-EXISTING rows. Blank bill_no
+   * NEVER enters this rule.
    */
   async assertNoDuplicateBill(
     p: { bill_no: string; supplier_name: string; date: string }
   ): Promise<void> {
-    const billNorm = String(p.bill_no ?? '').trim().toUpperCase()
+    const billNorm = normalizeBillNo(p.bill_no)
     if (!billNorm) return
-    const supplierNorm = String(p.supplier_name ?? '').trim().toLowerCase()
+    const supplierNorm = normalizePartyName(p.supplier_name)
     const targetDate = isoBusinessDate(p.date)
     const all = await db.purchases.toArray()
     const dup = all.find(
       (r) =>
         r.is_deleted !== true &&
-        String(r.bill_no ?? '').trim().toUpperCase() === billNorm &&
-        String(r.supplier_name ?? '').trim().toLowerCase() === supplierNorm &&
+        normalizeBillNo(r.bill_no) === billNorm &&
+        normalizePartyName(r.supplier_name) === supplierNorm &&
         isoBusinessDate(r.date) === targetDate
     )
     if (dup) {
@@ -1019,6 +1039,25 @@ export const PurchaseService = {
         `DUPLICATE_PURCHASE: Bill no ${billNorm} from ${dup.supplier_name} dated ` +
         `${targetDate} is already recorded (${dup.product_name}, id ${dup.id}). ` +
         `Save anyway only if the operator explicitly confirms this is a genuine repeat purchase.`
+      )
+    }
+    // Tier 2 — near-match: same bill + date, supplier only fuzzy-similar
+    // (typo). Requires the normalized names to be DIFFERENT strings (an
+    // exact normalized equality was already tier 1 above).
+    const near = all.find(
+      (r) =>
+        r.is_deleted !== true &&
+        normalizeBillNo(r.bill_no) === billNorm &&
+        isoBusinessDate(r.date) === targetDate &&
+        normalizePartyName(r.supplier_name) !== supplierNorm &&
+        similarPartyName(r.supplier_name, p.supplier_name)
+    )
+    if (near) {
+      throw new Error(
+        `DUPLICATE_PURCHASE_NEAR: Bill no ${billNorm} dated ${targetDate} is ` +
+        `already recorded under the supplier "${near.supplier_name}" ` +
+        `(vs "${p.supplier_name}" — possible spelling variant of the same ` +
+        `supplier, id ${near.id}, ${near.product_name}). Review before saving.`
       )
     }
   },
@@ -1048,6 +1087,9 @@ export const PurchaseService = {
         created_at: new Date().toISOString(),
         isSynced: false,
         synced_at: null,
+        // REQUEST-ONLY duplicate flag for /api/sync/push (stripped server-side
+        // before the Prisma upsert — see createBatch() for the full note).
+        ...(opts?.allowDuplicate === true ? { allow_duplicate: 1 } : {}),
       })
       const prod = await db.products.get(p.product_id)
       if (prod) {
@@ -1122,9 +1164,33 @@ export const PurchaseService = {
                 supplier_name: draft.supplier_name,
                 date: normalizedDate,
                 product_id: item.product_id,
+                total_pcs: item.total_pcs,
                 total_amount: item.total_amount,
               })
             }
+          }
+          // ---- Same-cart duplicate-line guard (double-scan protection) ----
+          // Two lines in the CURRENT unsaved cart with the exact same
+          // (product_id + total_pcs + round2(total_amount)) are practically
+          // always a double-scanned/double-added line. Genuinely different
+          // SKUs never collide (product_id is in the key), and the same
+          // product at a different qty/amount passes. Confirm-gated like the
+          // other rules (operator can still save after explicit review).
+          const seen = new Map<string, number>() // key → first line index
+          for (let i = 0; i < draft.items.length; i++) {
+            const item = draft.items[i]
+            const key = `${Number(item.product_id)}|${round2(item.total_pcs)}|${round2(item.total_amount)}`
+            const first = seen.get(key)
+            if (first !== undefined) {
+              throw new Error(
+                `DUPLICATE_PURCHASE: The current invoice has two identical lines ` +
+                `(line ${first + 1} and line ${i + 1}: ${item.product_name}, ` +
+                `${round2(item.total_pcs)} pcs, ₹${round2(item.total_amount).toFixed(2)}) — ` +
+                `possible double-scanned line. Remove or edit one of them, or save anyway ` +
+                `only after explicit confirmation.`
+              )
+            }
+            seen.set(key, i)
           }
         }
         for (const item of draft.items) {
@@ -1152,6 +1218,13 @@ export const PurchaseService = {
             created_at: now,
             isSynced: false,
             synced_at: null,
+            // REQUEST-ONLY duplicate flag — the operator explicitly confirmed
+            // this purchase. IndexedDB is schemaless so this transient property
+            // travels with the row to /api/sync/push (which READS it, then
+            // STRIPS it before the Prisma upsert — never a schema field).
+            // Once the row round-trips from pull it is gone (server rows never
+            // carry it). Mirrors the same flag stamped by update() below.
+            ...(draft.allowDuplicate === true ? { allow_duplicate: 1 } : {}),
           })
           createdIds.push(purchaseId as number)
 
@@ -1259,6 +1332,12 @@ export const PurchaseService = {
         expiry_date: isoNullableBusinessDate(patch.expiry_date),
         isSynced: false,
         synced_at: null,
+        // REQUEST-ONLY duplicate flag for /api/sync/push — preserved when the
+        // row was operator-confirmed before, (re)set when this edit was
+        // explicitly confirmed. Stripped server-side before the Prisma upsert.
+        ...(existing.allow_duplicate === 1 || opts?.allowDuplicate === true
+          ? { allow_duplicate: 1 as const }
+          : {}),
       })
 
       // Step 3: apply new stock + update product's purchase rate.
@@ -1436,18 +1515,21 @@ export const SaleService = {
     draft: SaleDraft,
     excludeId?: number
   ): Promise<void> {
-    const invoiceNoNorm = String(draft.invoice_no ?? '').trim()
+    const invoiceNoNorm = normalizeBillNo(draft.invoice_no)
     const targetDate = isoBusinessDate(draft.date)
     const targetAmount = round2(draft.total_amount)
     const allSales = await db.sales.toArray()
 
-    // ---- Rule 1: hard invoice_no block ----
+    // ---- Rule 1: hard invoice_no block (normalized) ----
+    // normalizeBillNo strips separators/case, so 'INV-001', 'INV/001' and
+    // 'inv001' are all the SAME invoice number — a formatting variant can
+    // no longer slip past the hard block.
     if (invoiceNoNorm) {
       const invDup = allSales.find(
         (s) =>
           s.id !== excludeId &&
           s.is_deleted !== true &&
-          String(s.invoice_no ?? '').trim() === invoiceNoNorm
+          normalizeBillNo(s.invoice_no) === invoiceNoNorm
       )
       if (invDup) {
         throw new Error(

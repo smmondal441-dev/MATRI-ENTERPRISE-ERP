@@ -11,6 +11,7 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
+import { normalizeBillNo, normalizePartyName, similarPartyName } from '@/lib/utils/normalize'
 
 export const dynamic = 'force-dynamic'
 
@@ -144,10 +145,15 @@ function snakeToCamel(s: string): string {
 //      DistributorSetting.email, SaleItem.hsnCode, etc.
 // ----------------------------------------------------------------------------
 
-// Fields that should be STRIPPED from the payload (server manages these)
+// Fields that should be STRIPPED from the payload (server manages these).
+// `allow_duplicate` / `allowDuplicate` are REQUEST-ONLY flags — they are read
+// by the server-side duplicate guard (purchases) but must NEVER reach the
+// Prisma upsert (no such column exists in prisma/schema.prisma → unknown
+// argument → PrismaClientValidationError).
 const STRIP_FIELDS = new Set([
   'isSynced', 'synced_at', 'is_synced',
   'id', // the Dexie auto-increment id — we use localId instead
+  'allow_duplicate', 'allowDuplicate',
 ])
 
 // BigInt field name patterns (by suffix or exact match).
@@ -421,6 +427,137 @@ async function dynamicUpsert(
 }
 
 // ----------------------------------------------------------------------------
+// SERVER-SIDE DUPLICATE-PURCHASE GUARD (last line of defense)
+// ----------------------------------------------------------------------------
+// The client-side guards (repository.ts assertNoDuplicateRow/Bill) normally
+// catch duplicates BEFORE they insert locally. This guard catches the paths
+// that bypass the UI: direct API pushes, BackupService imports, multi-device
+// collisions. It is deliberately CONSERVATIVE so it can never break a
+// legitimate push:
+//
+//   • TOMBSTONES ALWAYS PASS — records with is_deleted = true skip the check
+//     entirely (deletes must propagate unconditionally).
+//   • OPERATOR-CONFIRMED ROWS PASS — a request-only `allow_duplicate` flag
+//     (stamped on the Dexie row only after the operator explicitly confirmed
+//     the duplicate warning in the UI) skips the check. The flag is STRIPPED
+//     before dynamicUpsert() — it is NOT a schema column.
+//   • EDITS NEVER BLOCK THEMSELVES — the record's own localId is excluded from
+//     the candidate comparison, and every OTHER localId pushed in the SAME
+//     batch is excluded too (a 7-line vendor invoice legitimately shares one
+//     bill_no across its lines within a single createBatch push).
+//   • QUERY is a narrow Prisma findMany on exact camelCase field names
+//     verified against prisma/schema.prisma — `date` (String), `productId`
+//     (BigInt), `isDeleted: false` (Boolean) — then normalization + integer-
+//     cents comparison happens in TypeScript (SQLite SQL has no
+//     normalizeBillNo()).
+//   • FAILURE MODE IS STRUCTURED — a duplicate throws a clean
+//     DUPLICATE_PURCHASE_BLOCKED error which the per-record try/catch in the
+//     POST loop converts into an entry in `errors[]` (HTTP 200). The rest of
+//     the batch still syncs; SyncService quarantines (never deletes/wipes)
+//     the local row and the operator resolves it locally.
+// ----------------------------------------------------------------------------
+
+interface PurchaseCandidate {
+  localId: bigint | number
+  billNo: string
+  supplierName: string
+  date: string
+  totalPcs: number
+  totalAmount: number
+  productSku: string
+}
+
+async function assertNoServerDuplicatePurchase(
+  rec: any,
+  ownLocalId: bigint,
+  batchLocalIds: Set<string>
+): Promise<void> {
+  // Tombstones and operator-confirmed rows always pass.
+  if (toBool(rec.is_deleted)) return
+  if (toBool(rec.allow_duplicate ?? rec.allowDuplicate)) return
+
+  const billNorm = normalizeBillNo(rec.bill_no)
+  const supplierNorm = normalizePartyName(rec.supplier_name)
+  const dateStr = isoDateOnly(rec.date) || new Date(rec.created_at || Date.now()).toISOString().slice(0, 10)
+  const centsAmount = Math.round(toNum(rec.total_amount) * 100)
+  const pcs = toNum(rec.total_pcs)
+
+  // Narrow indexed-ish filter using EXACT Prisma field names from
+  // prisma/schema.prisma (date: String, productId: BigInt, isDeleted: Boolean).
+  // For the bill-level rule all lines of the same bill share date, so the
+  // product filter is only used for the row-level (blank bill_no) rule.
+  const where: any = { date: dateStr, isDeleted: false }
+  if (!billNorm) where.productId = toBigInt(rec.product_id)
+
+  const candidates: PurchaseCandidate[] = await db.purchase.findMany({
+    where,
+    select: {
+      localId: true, billNo: true, supplierName: true, date: true,
+      totalPcs: true, totalAmount: true, productSku: true,
+    },
+  })
+
+  // Exclude: the row being pushed (edit) and its same-batch siblings
+  // (multi-line invoices share bill_no legitimately within one push).
+  const relevant = candidates.filter(
+    (c) =>
+      String(c.localId) !== String(ownLocalId) &&
+      !batchLocalIds.has(String(c.localId))
+  )
+
+  for (const c of relevant) {
+    const cBill = normalizeBillNo(c.billNo)
+    const cSupplier = normalizePartyName(c.supplierName)
+
+    if (billNorm) {
+      // Bill-level rule (mirrors repository.ts assertNoDuplicateBill):
+      // EXACT tier — normalized bill + supplier + date.
+      if (cBill === billNorm && cSupplier === supplierNorm) {
+        throw new Error(
+          `DUPLICATE_PURCHASE_BLOCKED: Bill no ${billNorm} from ` +
+          `"${c.supplierName}" dated ${dateStr} already exists on the server ` +
+          `(sku ${c.productSku}, localId ${c.localId}). If this is a genuine ` +
+          `repeat purchase, confirm it in the app so it re-pushes with the ` +
+          `allow_duplicate flag.`
+        )
+      }
+      // NEAR tier — same bill + date, supplier only fuzzy-similar (typo).
+      if (
+        cBill === billNorm &&
+        cSupplier !== supplierNorm &&
+        similarPartyName(c.supplierName, rec.supplier_name)
+      ) {
+        throw new Error(
+          `DUPLICATE_PURCHASE_BLOCKED: Bill no ${billNorm} dated ${dateStr} is ` +
+          `already recorded on the server under the supplier ` +
+          `"${c.supplierName}" (vs "${toStr(rec.supplier_name)}" — possible ` +
+          `spelling variant, localId ${c.localId}). Correct the supplier name or ` +
+          `confirm the duplicate in the app.`
+        )
+      }
+    } else {
+      // Row-level rule for blank bill_no cash purchases (mirrors
+      // repository.ts assertNoDuplicateRow): supplier + date + product +
+      // total_pcs + integer-cents total_amount — all five must repeat.
+      if (
+        cSupplier === supplierNorm &&
+        String(c.date).slice(0, 10) === dateStr &&
+        Math.round(toNum(c.totalPcs) * 100) === Math.round(pcs * 100) &&
+        Math.round(toNum(c.totalAmount) * 100) === centsAmount
+      ) {
+        throw new Error(
+          `DUPLICATE_PURCHASE_BLOCKED: "${c.supplierName}" already has a ` +
+          `cash purchase (no bill no) of the same product (${pcs} pcs, ` +
+          `₹${(centsAmount / 100).toFixed(2)}) on ${dateStr} on the server ` +
+          `(localId ${c.localId}). If this is a genuine repeat, confirm it ` +
+          `in the app so it re-pushes with the allow_duplicate flag.`
+        )
+      }
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
 // Entity name → Prisma model delegate map
 // ----------------------------------------------------------------------------
 
@@ -483,9 +620,21 @@ export async function POST(req: NextRequest) {
       continue
     }
 
+    // Server-side duplicate guard (purchases only). Collect the localIds
+    // pushed in THIS batch first so multi-line invoices sharing one bill_no
+    // never block each other — only PRE-EXISTING server rows can block.
+    const batchLocalIds = new Set<string>(
+      entityName === 'purchases'
+        ? records.map((r: any) => String(toBigInt(r.id)))
+        : []
+    )
+
     const ids: (number | string)[] = []
     for (const rec of records) {
       try {
+        if (entityName === 'purchases') {
+          await assertNoServerDuplicatePurchase(rec, toBigInt(rec.id), batchLocalIds)
+        }
         const id = await dynamicUpsert(rec, model, entityName as string)
         ids.push(id)
       } catch (e: any) {

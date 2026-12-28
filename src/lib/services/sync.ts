@@ -423,6 +423,11 @@ export async function syncAllPending(): Promise<{
     // consecutive failures, add to the quarantine set so they're skipped
     // on future cycles. This prevents the "sync freeze" loop where a bad
     // record blocks every sync attempt forever.
+    //
+    // NOTE — the operator's local row is NEVER wiped: only records whose ids
+    // appear in `results[].ids` are marked isSynced=true; a failed record
+    // (including a server-blocked DUPLICATE_PURCHASE_BLOCKED one) stays
+    // locally pending until the operator resolves it.
     for (const err of json.errors) {
       if (err.id == null) continue
       const key = `${err.entity}:${err.id}`
@@ -433,6 +438,20 @@ export async function syncAllPending(): Promise<{
         console.warn(
           `[sync] QUARANTINED ${key} after ${count} failures: ${err.message?.slice(0, 100)}. ` +
           `It will be skipped on future sync cycles. Click "Sync Now" to retry.`
+        )
+      }
+    }
+
+    // Operator hint for server-blocked duplicate purchases — the row is safe
+    // locally; it needs a decision (fix the supplier/bill or delete the local
+    // duplicate), not a retry loop.
+    for (const err of json.errors) {
+      if (err.message?.startsWith('DUPLICATE_PURCHASE_BLOCKED')) {
+        console.warn(
+          `[sync] Server blocked a duplicate purchase push (${err.entity}[${err.id}]). ` +
+          `The local row is safe and pending. Resolve it in Purchase Entry / Recycle Bin — ` +
+          `either delete the duplicate line locally or edit the supplier/bill to match the ` +
+          `existing record. It will not be wiped automatically.`
         )
       }
     }

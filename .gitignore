@@ -52,3 +52,5 @@ prompt
 server.log
 # Skills directory
 /skills/
+# Dedupe purchase dry-run plans + apply logs (may contain business data — never commit)
+/dedupe-plans/

@@ -24,6 +24,13 @@
 //   node scripts/turso-schema-sync.mjs --dry-run  # show what WOULD change
 //   node scripts/turso-schema-sync.mjs --diagnose # read-only introspection
 //
+// NOTE — dedupe-purchases.mjs (historical purchase duplicate cleanup) is a
+// STANDALONE script. It must NEVER be wired into `git push` hooks,
+// `postinstall`, `next build`, or any page load — it only runs when the
+// operator invokes it explicitly (dry-run by default, --apply requires a
+// reviewed plan file). No schema change is needed for it (soft-delete
+// columns already exist).
+//
 // ENV (loaded from .env then .env.local,后者 overrides):
 //   DATABASE_URL=libsql://your-db.turso.io
 //   TURSO_AUTH_TOKEN=eyJ... (if your Turso DB requires auth)

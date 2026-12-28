@@ -34,6 +34,8 @@ import {
   TabsTrigger,
 } from '@/components/ui/tabs'
 import { useToast } from '@/hooks/use-toast'
+import Decimal from 'decimal.js'
+import { normalizeBillNo, normalizePartyName } from '@/lib/utils/normalize'
 import {
   FileText,
   Download,
@@ -46,6 +48,27 @@ const MONTHS = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December',
 ]
+
+// Decimal.js accumulator for money — ROUND_HALF_UP, 2dp, no float drift in
+// any CA-facing figure (all GST math in this report now goes through this).
+function decSum(values: (number | null | undefined)[]): number {
+  let acc = new Decimal(0)
+  for (const v of values) acc = acc.plus(v ?? 0)
+  return acc.toNumber()
+}
+
+/**
+ * Unique-bill identity for a purchase row: normalized bill_no + date +
+ * normalized supplier. Blank-bill cash purchases get a per-row identity so
+ * they are never collapsed together. Used to separate LINE count (what the
+ * table shows — one row per product line) from UNIQUE BILL count (what the
+ * CA actually files — one row per vendor invoice).
+ */
+function purchaseBillKey(p: { bill_no?: string; date: string; supplier_name?: string; id?: number }): string {
+  const bill = normalizeBillNo(p.bill_no)
+  if (!bill) return `CASH|${String(p.date).slice(0, 10)}|${p.id}`
+  return `${bill}|${String(p.date).slice(0, 10)}|${normalizePartyName(p.supplier_name)}`
+}
 
 export function GstReports() {
   return (
@@ -261,17 +284,14 @@ function Gstr1Report() {
   }, [sales, customers, fromMonth, year, settings, company, saleCompanyMap, saleItemsMap, productCompanyMap])
 
   const totals = useMemo(() => {
-    return rows.reduce(
-      (acc, r) => {
-        acc.taxable += r.taxable_amount
-        acc.cgst += r.cgst
-        acc.sgst += r.sgst
-        acc.igst += r.igst
-        acc.total += r.total_amount
-        return acc
-      },
-      { taxable: 0, cgst: 0, sgst: 0, igst: 0, total: 0 }
-    )
+    // decimal.js — every CA-facing figure is float-drift-free.
+    return {
+      taxable: decSum(rows.map((r) => r.taxable_amount)),
+      cgst: decSum(rows.map((r) => r.cgst)),
+      sgst: decSum(rows.map((r) => r.sgst)),
+      igst: decSum(rows.map((r) => r.igst)),
+      total: decSum(rows.map((r) => r.total_amount)),
+    }
   }, [rows])
 
   const exportCsv = () => {
@@ -433,16 +453,33 @@ function Gstr2Report() {
   }, [purchases, month, year, company, productCompanyMap])
 
   const totals = useMemo(() => {
-    return rows.reduce(
-      (acc, r) => {
-        acc.taxable += r.taxable_amount
-        acc.cgst += r.cgst
-        acc.sgst += r.sgst
-        acc.total += r.total_amount
-        return acc
-      },
-      { taxable: 0, cgst: 0, sgst: 0, total: 0 }
-    )
+    // decimal.js — every CA-facing figure is float-drift-free.
+    return {
+      taxable: decSum(rows.map((r) => r.taxable_amount)),
+      cgst: decSum(rows.map((r) => r.cgst)),
+      sgst: decSum(rows.map((r) => r.sgst)),
+      total: decSum(rows.map((r) => r.total_amount)),
+    }
+  }, [rows])
+
+  // Unique vendor invoices (normalized bill + date + supplier) — distinct
+  // from the LINE count. Blank-bill cash purchases count per-row.
+  const uniqueBills = useMemo(() => new Set(rows.map(purchaseBillKey)).size, [rows])
+
+  // Formatting-variant detector: normalized groups that contain more than
+  // one RAW (bill_no, supplier) spelling — i.e. the 'SD2026-2027/01' vs
+  // 'SD/2026-2027/01' / 'S D Enterprise' vs 'S D Enterprice' pattern that
+  // duplicated the Nov-2026 Dukes report.
+  const duplicateVariantBills = useMemo(() => {
+    const groups = new Map<string, Set<string>>()
+    for (const r of rows) {
+      const key = purchaseBillKey(r)
+      if (!groups.has(key)) groups.set(key, new Set())
+      groups.get(key)!.add(`${r.bill_no ?? ''} / ${r.supplier_name ?? ''}`)
+    }
+    let count = 0
+    for (const variants of groups.values()) if (variants.size > 1) count++
+    return count
   }, [rows])
 
   const exportCsv = () => {
@@ -451,6 +488,8 @@ function Gstr2Report() {
       ['Period:', `${MONTHS[Number(month)]} ${year}`],
       ['Company:', company.trim() || 'All'],
       ['Distributor:', settings?.store_name ?? '', 'GSTIN:', settings?.gstin ?? ''],
+      ['Line Items (product rows):', rows.length],
+      ['Unique Bills (normalized bill no + date + supplier):', uniqueBills],
       [],
       ['Date', 'Supplier Invoice No', 'Supplier Name', 'Supplier GSTIN', 'HSN', 'Taxable Amount', 'CGST', 'SGST', 'Total Tax', 'Total Amount'],
       ...rows.map((r) => [
@@ -513,12 +552,23 @@ function Gstr2Report() {
           </Field>
         </div>
 
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <Mini label="Bills" value={String(rows.length)} />
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+          <Mini label="Unique Bills" value={String(uniqueBills)} />
+          <Mini label="Lines" value={String(rows.length)} />
           <Mini label="Taxable" value={formatINR(totals.taxable)} />
           <Mini label="Input GST" value={formatINR(totals.cgst + totals.sgst)} variant="info" />
           <Mini label="Total" value={formatINR(totals.total)} variant="success" />
         </div>
+
+        {duplicateVariantBills > 0 && (
+          <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800">
+            <strong>Possible duplicate bills detected:</strong> {duplicateVariantBills} normalized
+            bill group(s) contain more than one raw bill-number / supplier spelling
+            (e.g. <code>SD2026-2027/01</code> vs <code>SD/2026-2027/01</code>, or a supplier-name
+            typo). Lines and Unique Bills count differently because of it — review these bills
+            in Purchase Entry before filing.
+          </div>
+        )}
 
         {rows.length === 0 ? (
           <div className="rounded-md bg-muted/40 p-6 text-center text-sm text-muted-foreground">
@@ -613,13 +663,15 @@ function MonthlySummary() {
       return true
     })
 
-    // ---- Partial bill calculation for sales ----
+    // ---- Partial bill calculation for sales (decimal.js — no float drift) ----
     let outputTaxable: number
     let outputCGST: number
     let outputSGST: number
 
     if (companyQuery) {
-      let taxable = 0, cgst = 0, sgst = 0
+      let taxable = new Decimal(0)
+      let cgst = new Decimal(0)
+      let sgst = new Decimal(0)
       for (const s of sRows) {
         const items = saleItemsMap.get(String(s.id)) ?? []
         const companyItems = items.filter(
@@ -628,29 +680,35 @@ function MonthlySummary() {
             return c.toLowerCase().includes(companyQuery)
           }
         )
-        taxable += companyItems.reduce((sum: number, si: any) => sum + (si.taxable_amount ?? 0), 0)
-        cgst += companyItems.reduce((sum: number, si: any) => sum + (si.cgst ?? 0), 0)
-        sgst += companyItems.reduce((sum: number, si: any) => sum + (si.sgst ?? 0), 0)
+        for (const si of companyItems) {
+          taxable = taxable.plus(si.taxable_amount ?? 0)
+          cgst = cgst.plus(si.cgst ?? 0)
+          sgst = sgst.plus(si.sgst ?? 0)
+        }
       }
-      outputTaxable = taxable
-      outputCGST = cgst
-      outputSGST = sgst
+      outputTaxable = taxable.toNumber()
+      outputCGST = cgst.toNumber()
+      outputSGST = sgst.toNumber()
     } else {
-      outputTaxable = sRows.reduce((s, x) => s + x.subtotal, 0)
-      outputCGST = sRows.reduce((s, x) => s + x.cgst, 0)
-      outputSGST = sRows.reduce((s, x) => s + x.sgst, 0)
+      outputTaxable = decSum(sRows.map((x) => x.subtotal))
+      outputCGST = decSum(sRows.map((x) => x.cgst))
+      outputSGST = decSum(sRows.map((x) => x.sgst))
     }
 
-    const inputTaxable = pRows.reduce((s, x) => s + x.taxable_amount, 0)
-    const inputCGST = pRows.reduce((s, x) => s + x.cgst, 0)
-    const inputSGST = pRows.reduce((s, x) => s + x.sgst, 0)
-    const netCGST = outputCGST - inputCGST
-    const netSGST = outputSGST - inputSGST
-    const totalOutput = outputCGST + outputSGST
-    const totalInput = inputCGST + inputSGST
-    const netGST = totalOutput - totalInput
+    // ---- Input (purchases) — decimal.js + unique bill counting ----
+    const inputTaxable = decSum(pRows.map((x) => x.taxable_amount))
+    const inputCGST = decSum(pRows.map((x) => x.cgst))
+    const inputSGST = decSum(pRows.map((x) => x.sgst))
+    const purchaseUniqueBills = new Set(pRows.map(purchaseBillKey)).size
+    const netCGST = new Decimal(outputCGST).minus(inputCGST).toNumber()
+    const netSGST = new Decimal(outputSGST).minus(inputSGST).toNumber()
+    const totalOutput = new Decimal(outputCGST).plus(outputSGST).toNumber()
+    const totalInput = new Decimal(inputCGST).plus(inputSGST).toNumber()
+    const netGST = new Decimal(totalOutput).minus(totalInput).toNumber()
     return {
-      salesCount: sRows.length, purchaseCount: pRows.length,
+      salesCount: sRows.length,
+      purchaseCount: pRows.length,
+      purchaseUniqueBills,
       outputTaxable, outputCGST, outputSGST,
       inputTaxable, inputCGST, inputSGST,
       netCGST, netSGST, totalOutput, totalInput, netGST,
@@ -673,7 +731,8 @@ function MonthlySummary() {
       ['Total Output GST', data.totalOutput.toFixed(2)],
       [],
       ['--- INPUT (Purchases / ITC) ---', ''],
-      ['Purchase Bills', data.purchaseCount],
+      ['Purchase Line Items', data.purchaseCount],
+      ['Unique Purchase Bills (normalized)', data.purchaseUniqueBills],
       ['Input Taxable', data.inputTaxable.toFixed(2)],
       ['Input CGST (ITC)', data.inputCGST.toFixed(2)],
       ['Input SGST (ITC)', data.inputSGST.toFixed(2)],
@@ -762,7 +821,7 @@ function MonthlySummary() {
               CGST {formatINR(data.inputCGST)} + SGST {formatINR(data.inputSGST)}
             </div>
             <div className="mt-1 text-[10px] text-emerald-600">
-              From {data.purchaseCount} purchase bills · Taxable {formatINR(data.inputTaxable)}
+              From {data.purchaseUniqueBills} unique bills · {data.purchaseCount} line items · Taxable {formatINR(data.inputTaxable)}
             </div>
           </div>
 

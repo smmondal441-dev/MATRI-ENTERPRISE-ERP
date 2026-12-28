@@ -706,24 +706,36 @@ export function PurchaseEntry() {
       resetForm()
     } catch (e) {
       const msg = String(e instanceof Error ? e.message : e)
-      if (msg.startsWith('DUPLICATE_PURCHASE:') && opts?.allowDuplicate !== true) {
+      const isDupExact = msg.startsWith('DUPLICATE_PURCHASE:')
+      const isDupNear = msg.startsWith('DUPLICATE_PURCHASE_NEAR:')
+      if ((isDupExact || isDupNear) && opts?.allowDuplicate !== true) {
         // Clear warning confirmation naming the conflicting supplier, bill
         // no, date and amount — the operator must explicitly confirm before
         // a potential duplicate purchase is saved (genuine repeat purchases
-        // are NOT silently blocked).
+        // are NOT silently blocked). NEAR = same bill + date but a
+        // fuzzy-similar supplier spelling (e.g. 'S D Enterprise' vs
+        // 'S D Enterprice') — shown as a review modal so the operator can
+        // correct the spelling instead of confirming.
         savingRef.current = false
         const proceed = await confirm({
-          title: 'Possible duplicate purchase',
+          title: isDupNear
+            ? 'Similar supplier spelling on an existing bill'
+            : 'Possible duplicate purchase',
           description:
-            msg.replace('DUPLICATE_PURCHASE:', '').trim() +
-            ' Save this purchase anyway?',
+            msg
+              .replace('DUPLICATE_PURCHASE_NEAR:', '')
+              .replace('DUPLICATE_PURCHASE:', '')
+              .trim() +
+            (isDupNear
+              ? ' You can cancel and correct the supplier name spelling, or save anyway.'
+              : ' Save this purchase anyway?'),
           confirmLabel: 'Save anyway',
           destructive: true,
         })
         if (proceed) {
           await saveInvoice({ allowDuplicate: true })
         }
-      } else if (msg.startsWith('DUPLICATE_PURCHASE:')) {
+      } else if (isDupExact || isDupNear) {
         toast({
           title: 'Duplicate purchase blocked',
           description: msg,
@@ -864,22 +876,32 @@ export function PurchaseEntry() {
       setEditPurchase(null)
     } catch (e) {
       const msg = String(e instanceof Error ? e.message : e)
-      if (msg.startsWith('DUPLICATE_PURCHASE:') && opts?.allowDuplicate !== true) {
-        // Row-edit duplicate — same supplier + date + product + amount as
-        // another row. Operator must explicitly confirm saving anyway.
+      const isDupExact = msg.startsWith('DUPLICATE_PURCHASE:')
+      const isDupNear = msg.startsWith('DUPLICATE_PURCHASE_NEAR:')
+      if ((isDupExact || isDupNear) && opts?.allowDuplicate !== true) {
+        // Row-edit duplicate — same supplier + date + product + qty + amount as
+        // another row, OR a near-miss supplier spelling on the same bill.
+        // Operator must explicitly confirm saving anyway.
         editSavingLockRef.current = false
         const proceed = await confirm({
-          title: 'Possible duplicate purchase',
+          title: isDupNear
+            ? 'Similar supplier spelling on an existing bill'
+            : 'Possible duplicate purchase',
           description:
-            msg.replace('DUPLICATE_PURCHASE:', '').trim() +
-            ' Save this edit anyway?',
+            msg
+              .replace('DUPLICATE_PURCHASE_NEAR:', '')
+              .replace('DUPLICATE_PURCHASE:', '')
+              .trim() +
+            (isDupNear
+              ? ' You can cancel and correct the supplier name spelling, or save anyway.'
+              : ' Save this edit anyway?'),
           confirmLabel: 'Save anyway',
           destructive: true,
         })
         if (proceed) {
           await saveEdit({ allowDuplicate: true })
         }
-      } else if (msg.startsWith('DUPLICATE_PURCHASE:')) {
+      } else if (isDupExact || isDupNear) {
         toast({
           title: 'Duplicate purchase blocked',
           description: msg,

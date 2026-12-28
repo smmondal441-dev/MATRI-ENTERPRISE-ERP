@@ -110,6 +110,15 @@ export interface Purchase {
   mfg_date?: string // manufacturing date (YYYY-MM-DD), optional
   expiry_date?: string // expiry date (YYYY-MM-DD), optional
   is_deleted?: boolean // Soft Delete
+
+  // REQUEST-ONLY duplicate-confirmation flag (NOT a schema field). IndexedDB is
+  // schemaless, so PurchaseService can stamp this transient property on a row
+  // whose duplicate warning the operator explicitly confirmed — it travels with
+  // the row to /api/sync/push, which READS it to skip the server-side duplicate
+  // block and then STRIPS it before the Prisma upsert (prisma/schema.prisma has
+  // NO allow_duplicate column). It disappears on the next pull (server rows
+  // never carry it) and is never indexed. Purely a sync request hint.
+  allow_duplicate?: 1
   created_at: string
 
   // v5 — Hybrid sync
